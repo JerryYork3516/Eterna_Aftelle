@@ -405,16 +405,18 @@ bool StandardMicMode() {
 - (void)printHardwareWitness {
   std::printf("input=TinyUSB device_id=%u rate=%.0f channels=%u "
               "output=Mac_mini_speaker device_id=%u rate=%.0f channels=%u "
-              "platform_vp=off mic_mode=Standard\n",
+              "platform_vp=off mic_mode=Standard route_topology=%s\n",
               _target.input, _format.inputRate, _format.inputChannels,
-              _target.output, _format.outputRate, _format.outputChannels);
+              _target.output, _format.outputRate, _format.outputChannels,
+              _format.sharedAggregate ? "shared_aggregate" : "direct");
   if (_pcm->uiOwner) {
     // validateLive just checked the actual I/O units, live defaults, and Standard Mic Mode.
-    std::printf("fact_route_input=TinyUSB\nfact_route_output=Mac_mini_speaker\n"
+    std::printf("fact_route_input=TinyUSB\nfact_route_output=Mac_mini_speaker\nfact_route_topology=%s\n"
                 "fact_route_input_default_match=1\nfact_route_output_default_match=1\n"
                 "fact_hw_input_rate_hz=%.0f\nfact_hw_input_channels=%u\n"
                 "fact_hw_output_rate_hz=%.0f\nfact_hw_output_channels=%u\n"
                 "fact_standard_mic_mode=1\n",
+                _format.sharedAggregate ? "shared_aggregate" : "direct",
                 _format.inputRate, _format.inputChannels, _format.outputRate, _format.outputChannels);
   }
 }

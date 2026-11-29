@@ -135,6 +135,7 @@ final class NativeVoiceLiveKitLab {
     private nonisolated static let labelMeasurements: [String: Set<String>] = [
         "fact_route_input": ["TinyUSB"],
         "fact_route_output": ["Mac_mini_speaker"],
+        "fact_route_topology": ["direct", "shared_aggregate"],
         "fact_vp_pre_scope": ["running", "stopped"],
         "fact_vp_post_scope": ["running", "stopped"]
     ]
@@ -181,7 +182,13 @@ final class NativeVoiceLiveKitLab {
         "TinyUSB input level is unreadable or differs from 60.49%": "input_level_mismatch",
         "Mac mini speaker level is unreadable or differs from 59.86%": "output_level_mismatch",
         "device is muted or has an unreadable mute control": "mute_unverified",
+        "actual audio unit input device read failed": "active_input_query_failed",
+        "actual audio unit output device read failed": "active_output_query_failed",
         "actual audio unit input does not match TinyUSB": "active_input_mismatch",
+        "shared audio unit is not a verified private aggregate without taps": "aggregate_topology_unverified",
+        "shared aggregate active subdevice list could not be read as a pair": "aggregate_members_unverified",
+        "shared aggregate active devices do not match the frozen routes": "aggregate_members_mismatch",
+        "shared aggregate cannot prove separate physical input and output directions": "aggregate_directions_unverified",
         "actual audio unit output does not match the Mac mini speaker": "active_output_mismatch",
         "Apple voice processing is enabled in the device audio graph": "platform_voice_processing_enabled",
         "actual hardware format is unavailable": "hardware_format_unavailable",

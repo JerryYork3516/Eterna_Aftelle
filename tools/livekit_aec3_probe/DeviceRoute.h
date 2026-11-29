@@ -15,10 +15,12 @@ struct Format {
   double outputRate;
   unsigned inputChannels;
   unsigned outputChannels;
+  bool sharedAggregate = false;
 
   bool operator==(const Format &other) const {
     return inputRate == other.inputRate && outputRate == other.outputRate &&
-        inputChannels == other.inputChannels && outputChannels == other.outputChannels;
+        inputChannels == other.inputChannels && outputChannels == other.outputChannels &&
+        sharedAggregate == other.sharedAggregate;
   }
 };
 

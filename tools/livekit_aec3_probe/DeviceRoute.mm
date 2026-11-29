@@ -99,7 +99,7 @@ bool MatchesLevel(Float32 value, long expected) {
       std::lround(static_cast<double>(value) * 10000.0) == expected;
 }
 
-unsigned ChannelCount(AudioDeviceID device, AudioObjectPropertyScope scope) {
+bool ReadChannelCount(AudioDeviceID device, AudioObjectPropertyScope scope, unsigned &channels) {
   constexpr unsigned maxBuffers = 32;
   constexpr size_t header = offsetof(AudioBufferList, mBuffers);
   alignas(AudioBufferList) std::array<std::byte, header + maxBuffers * sizeof(AudioBuffer)> bytes{};
@@ -107,19 +107,24 @@ unsigned ChannelCount(AudioDeviceID device, AudioObjectPropertyScope scope) {
   UInt32 size = bytes.size();
   if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, bytes.data()) != noErr ||
       size < header || size > bytes.size()) {
-    return 0;
+    return false;
   }
   UInt32 buffers = 0;
   std::memcpy(&buffers, bytes.data() + offsetof(AudioBufferList, mNumberBuffers), sizeof(buffers));
-  if (buffers > (size - header) / sizeof(AudioBuffer)) return 0;
-  unsigned channels = 0;
+  if (buffers > (size - header) / sizeof(AudioBuffer)) return false;
+  channels = 0;
   for (UInt32 i = 0; i < buffers; ++i) {
     AudioBuffer buffer;
     std::memcpy(&buffer, bytes.data() + header + i * sizeof(buffer), sizeof(buffer));
-    if (buffer.mNumberChannels > 64 - channels) return 0;
+    if (buffer.mNumberChannels > 64 - channels) return false;
     channels += buffer.mNumberChannels;
   }
-  return channels;
+  return true;
+}
+
+unsigned ChannelCount(AudioDeviceID device, AudioObjectPropertyScope scope) {
+  unsigned channels = 0;
+  return ReadChannelCount(device, scope, channels) ? channels : 0;
 }
 
 bool CheckLevel(AudioDeviceID device, AudioObjectPropertyScope scope, long expected) {
@@ -168,11 +173,63 @@ bool ReadDefault(AudioObjectPropertySelector selector, AudioDeviceID &device) {
       device != kAudioObjectUnknown;
 }
 
-bool ReadUnitDevice(AudioUnit unit, AudioUnitElement element, AudioDeviceID &device) {
+bool ReadUnitDevice(AudioUnit unit, AudioDeviceID &device) {
   UInt32 size = sizeof(device);
   return unit && AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                      kAudioUnitScope_Global, element, &device, &size) == noErr &&
+                                      kAudioUnitScope_Global, 0, &device, &size) == noErr &&
       size == sizeof(device) && device != kAudioObjectUnknown;
+}
+
+bool IsPrivateAggregateWithoutTaps(AudioDeviceID device) {
+  UInt32 transport = 0;
+  if (!Read(device, {kAudioDevicePropertyTransportType, global, main}, transport) ||
+      transport != kAudioDeviceTransportTypeAggregate) return false;
+
+  CFDictionaryRef composition = nullptr;
+  const bool hasComposition = Read(device, {kAudioAggregateDevicePropertyComposition, global, main}, composition);
+  NSDictionary *details = CFBridgingRelease(composition);
+  if (!hasComposition || ![details isKindOfClass:NSDictionary.class]) return false;
+  NSNumber *privateFlag = details[@kAudioAggregateDeviceIsPrivateKey];
+  if (![privateFlag isKindOfClass:NSNumber.class] || !privateFlag.boolValue) return false;
+
+  if (@available(macOS 14.2, *)) {
+    CFArrayRef taps = nullptr;
+    const bool read = Read(device, {kAudioAggregateDevicePropertyTapList, global, main}, taps);
+    NSArray *tapList = CFBridgingRelease(taps);
+    return read && [tapList isKindOfClass:NSArray.class] && tapList.count == 0;
+  }
+  return true;
+}
+
+bool CheckSharedAggregate(AudioDeviceID device, const Target &target,
+                          const Format &format, const char *&error) {
+  if (!IsPrivateAggregateWithoutTaps(device)) {
+    return Fail(error, "shared audio unit is not a verified private aggregate without taps");
+  }
+  std::array<AudioObjectID, 2> members{};
+  const AudioObjectPropertyAddress property{kAudioAggregateDevicePropertyActiveSubDeviceList, global, main};
+  UInt32 size = sizeof(members);
+  if (AudioObjectGetPropertyData(device, &property, 0, nullptr, &size, members.data()) != noErr ||
+      size != sizeof(members)) {
+    return Fail(error, "shared aggregate active subdevice list could not be read as a pair");
+  }
+  if (target.input == target.output ||
+      !((members[0] == target.input && members[1] == target.output) ||
+        (members[0] == target.output && members[1] == target.input))) {
+    return Fail(error, "shared aggregate active devices do not match the frozen routes");
+  }
+
+  // Membership alone does not tell us which device supplies each direction.
+  unsigned inputCapture = 0, inputPlayback = 0, outputCapture = 0, outputPlayback = 0;
+  if (!ReadChannelCount(target.input, inputScope, inputCapture) ||
+      !ReadChannelCount(target.input, outputScope, inputPlayback) ||
+      !ReadChannelCount(target.output, inputScope, outputCapture) ||
+      !ReadChannelCount(target.output, outputScope, outputPlayback) ||
+      inputCapture != format.inputChannels || inputPlayback != 0 ||
+      outputCapture != 0 || outputPlayback != format.outputChannels) {
+    return Fail(error, "shared aggregate cannot prove separate physical input and output directions");
+  }
+  return true;
 }
 
 }  // namespace
@@ -206,15 +263,21 @@ bool CheckEngine(AVAudioEngine *engine, const Target &target, Format &format, co
   error = nullptr;
   if (!engine || engine.isInManualRenderingMode) return Fail(error, "expected a device audio engine");
 
-  AudioDeviceID input = kAudioObjectUnknown;
-  AudioDeviceID output = kAudioObjectUnknown;
   AVAudioInputNode *inNode = engine.inputNode;
   AVAudioOutputNode *outNode = engine.outputNode;
-  if (!ReadUnitDevice(inNode.audioUnit, 1, input) || input != target.input) {
-    return Fail(error, "actual audio unit input does not match TinyUSB");
+  const AudioUnit inputUnit = inNode.audioUnit;
+  const AudioUnit outputUnit = outNode.audioUnit;
+  AudioDeviceID input = kAudioObjectUnknown;
+  if (!ReadUnitDevice(inputUnit, input)) {
+    return Fail(error, "actual audio unit input device read failed");
   }
-  if (!ReadUnitDevice(outNode.audioUnit, 0, output) || output != target.output) {
-    return Fail(error, "actual audio unit output does not match the Mac mini speaker");
+  if (!outputUnit) return Fail(error, "actual audio unit output device read failed");
+  const bool shared = inputUnit == outputUnit;
+  if (!shared) {
+    AudioDeviceID output = kAudioObjectUnknown;
+    if (input != target.input) return Fail(error, "actual audio unit input does not match TinyUSB");
+    if (!ReadUnitDevice(outputUnit, output)) return Fail(error, "actual audio unit output device read failed");
+    if (output != target.output) return Fail(error, "actual audio unit output does not match the Mac mini speaker");
   }
   if (inNode.isVoiceProcessingEnabled || outNode.isVoiceProcessingEnabled) {
     return Fail(error, "Apple voice processing is enabled in the device audio graph");
@@ -222,7 +285,7 @@ bool CheckEngine(AVAudioEngine *engine, const Target &target, Format &format, co
 
   Target current{};
   if (!SelectDefaults(current, error)) return false;
-  if (current.input != input || current.output != output) {
+  if (current.input != target.input || current.output != target.output) {
     return Fail(error, "system default audio routes changed");
   }
   AVAudioFormat *inputFormat = [inNode inputFormatForBus:0];
@@ -232,8 +295,10 @@ bool CheckEngine(AVAudioEngine *engine, const Target &target, Format &format, co
       inputFormat.channelCount == 0 || outputFormat.channelCount == 0) {
     return Fail(error, "actual hardware format is unavailable");
   }
-  format = {inputFormat.sampleRate, outputFormat.sampleRate,
-            inputFormat.channelCount, outputFormat.channelCount};
+  Format checked{inputFormat.sampleRate, outputFormat.sampleRate,
+                 inputFormat.channelCount, outputFormat.channelCount, shared};
+  if (shared && !CheckSharedAggregate(input, target, checked, error)) return false;
+  format = checked;
   return true;
 }
 
