@@ -657,7 +657,10 @@ bool RunTrial(DevicePcm &pcm, Start start, Score score, Stop stop) {
   const bool started = start();
   const bool accepted = started && !pcm.fault && !pcm.Cancelled() && score();
   pcm.gate.Close();
-  if (pcm.uiOwner) std::puts("phase=stopping");
+  if (pcm.uiOwner) {
+    std::puts("phase=stopping");
+    std::fflush(stdout);
+  }
   const bool stopped = stop(started);
   pcm.statsDrained = WaitForDrain(pcm);
   std::printf("adm_stop_release=%d admitted_probe_callbacks_drained=%d\n", stopped, pcm.statsDrained);
@@ -668,8 +671,12 @@ bool RunTrial(DevicePcm &pcm, Start start, Score score, Stop stop) {
 }
 
 void Cue(const DevicePcm &pcm, const char *phase, const char *terminalMessage) {
-  if (pcm.uiOwner) std::printf("phase=%s\n", phase);
-  else std::puts(terminalMessage);
+  if (pcm.uiOwner) {
+    std::printf("phase=%s\n", phase);
+    std::fflush(stdout);
+  } else {
+    std::puts(terminalMessage);
+  }
 }
 
 bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *adm,

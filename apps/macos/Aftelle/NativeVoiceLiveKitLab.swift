@@ -532,38 +532,45 @@ final class NativeVoiceLiveKitLab {
     ) async -> ChildOutput {
         defer { try? handle.close() }
         var result = ChildOutput()
+        var chunk = [UInt8](repeating: 0, count: 4_096)
         var line = [UInt8]()
         var budget = 128 * 1_024
         var truncated = false
-        do {
-            while let bytes = try handle.read(upToCount: 4_096), !bytes.isEmpty {
-                for byte in bytes {
-                    if budget == 0 { truncated = true }
-                    if budget > 0 { budget -= 1 }
-                    if byte != 10 {
-                        if truncated || line.count == 2_048 { truncated = true } else { line.append(byte) }
-                        continue
-                    }
-                    if truncated {
-                        result.complete = false
-                        result.redactedLines += 1
-                    } else if let text = String(bytes: line, encoding: .utf8) {
-                        if isError {
-                            if !recordFailure(text, in: &result) { result.redactedLines += 1 }
-                        } else {
-                            let parsed = recordLine(text, in: &result)
-                            if !parsed.accepted { result.redactedLines += 1 }
-                            if let phase = parsed.phase, let onCue { await onCue(phase) }
-                        }
-                    } else {
-                        result.redactedLines += 1
-                    }
-                    line.removeAll(keepingCapacity: true)
-                    truncated = false
-                }
+        while true {
+            // A cue must be delivered while the writer still holds the pipe open.
+            let count = chunk.withUnsafeMutableBytes { bytes in
+                Darwin.read(handle.fileDescriptor, bytes.baseAddress, bytes.count)
             }
-        } catch {
-            result.complete = false
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                result.complete = false
+                break
+            }
+            for byte in chunk[..<count] {
+                if budget == 0 { truncated = true }
+                if budget > 0 { budget -= 1 }
+                if byte != 10 {
+                    if truncated || line.count == 2_048 { truncated = true } else { line.append(byte) }
+                    continue
+                }
+                if truncated {
+                    result.complete = false
+                    result.redactedLines += 1
+                } else if let text = String(bytes: line, encoding: .utf8) {
+                    if isError {
+                        if !recordFailure(text, in: &result) { result.redactedLines += 1 }
+                    } else {
+                        let parsed = recordLine(text, in: &result)
+                        if !parsed.accepted { result.redactedLines += 1 }
+                        if let phase = parsed.phase, let onCue { await onCue(phase) }
+                    }
+                } else {
+                    result.redactedLines += 1
+                }
+                line.removeAll(keepingCapacity: true)
+                truncated = false
+            }
         }
         if !line.isEmpty || truncated {
             result.complete = false
