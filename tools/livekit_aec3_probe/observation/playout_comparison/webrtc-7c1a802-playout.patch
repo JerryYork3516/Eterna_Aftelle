@@ -1,0 +1,284 @@
+--- a/audio/audio_state.cc
++++ b/audio/audio_state.cc
+@@ -10,6 +10,8 @@
+
+ #include "audio/audio_state.h"
+
++#pragma clang unsafe_buffer_usage begin
++
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
+@@ -25,6 +27,17 @@
+ #include "api/task_queue/task_queue_base.h"
+ #include "api/units/time_delta.h"
+ #include "audio/audio_send_stream.h"
++#include <algorithm>
++#include "audio/audio_receive_stream.h"
++#include "api/audio_codecs/builtin_audio_decoder_factory.h"
++#include "api/call/audio_sink.h"
++#include "api/environment/environment_factory.h"
++#include "call/rtp_stream_receiver_controller.h"
++#include "modules/pacing/packet_router.h"
++#include "modules/rtp_rtcp/source/rtp_packet_received.h"
++#include "rtc_base/thread.h"
++#include "system_wrappers/include/clock.h"
++#include "aftelle_offline_playout_audit.h"
+ #include "call/audio_receive_stream.h"
+ #include "call/audio_sender.h"
+ #include "call/audio_state.h"
+@@ -33,7 +46,67 @@
+ #include "rtc_base/task_utils/repeating_task.h"
+
+ namespace webrtc {
++namespace offline_playout_audit {
++thread_local Frame* current_frame = nullptr;
++}  // namespace offline_playout_audit
++
+ namespace internal {
++namespace {
++using offline_playout_audit::Frame;
++using offline_playout_audit::current_frame;
++using offline_playout_audit::kFrames;
++using offline_playout_audit::kRate;
++constexpr uint32_t kSsrc = 24680;
++constexpr uint8_t kPayloadType = 112;
++constexpr uint32_t kInitialTimestamp = 1620000;
++constexpr uint16_t kInitialSequence = 300;
++AudioState* audit_state = nullptr;
++Thread* audit_worker = nullptr;
++thread_local bool synchronous_audit = false;
++
++class LocalRtcpDiscard final : public Transport {
++ public:
++  bool SendRtp(std::span<const uint8_t>, const PacketOptions&) override {
++    return false;
++  }
++  bool SendRtcp(std::span<const uint8_t>, const PacketOptions&) override {
++    return true;
++  }
++};
++
++class LocalSinkRegistry final : public RtpSinkValidator {
++ public:
++  void OnSinkAdded(RtpPacketSinkInterface* sink) override { sink_ = sink; }
++  void OnSinkRemoved(RtpPacketSinkInterface*) override { sink_ = nullptr; }
++  bool IsValidSink(RtpPacketSinkInterface* sink) const override {
++    return sink && sink == sink_;
++  }
++
++ private:
++  RtpPacketSinkInterface* sink_ = nullptr;
++};
++
++class DecodeWitness final : public AudioSinkInterface {
++ public:
++  void OnData(const Data& audio) override {
++    Frame& frame = *current_frame;
++    RTC_CHECK_EQ(audio.channels, 1);
++    RTC_CHECK_LE(audio.samples_per_channel, kFrames);
++    frame.decoded_rate = audio.sample_rate;
++    frame.decoded_frames = audio.samples_per_channel;
++    frame.decoded_timestamp = audio.timestamp;
++    std::copy_n(audio.data, audio.samples_per_channel, frame.decoded);
++  }
++};
++
++struct SynchronousAudit {
++  SynchronousAudit() { synchronous_audit = true; }
++  ~SynchronousAudit() {
++    current_frame = nullptr;
++    synchronous_audit = false;
++  }
++};
++}  // namespace
+
+ AudioState::AudioState(const AudioState::Config& config)
+     : config_(config),
+@@ -49,6 +122,10 @@
+   RTC_DCHECK(receiving_streams_.empty());
+   RTC_DCHECK(sending_streams_.empty());
+   RTC_DCHECK(!null_audio_poller_.Running());
++  if (audit_state == this) {
++    audit_state = nullptr;
++    audit_worker = nullptr;
++  }
+ }
+
+ AudioProcessing* AudioState::audio_processing() {
+@@ -56,6 +133,10 @@
+ }
+
+ AudioTransport* AudioState::audio_transport() {
++  if (!audit_state && Thread::Current()) {
++    audit_state = this;
++    audit_worker = Thread::Current();
++  }
+   return &audio_transport_;
+ }
+
+@@ -88,8 +169,8 @@
+     RTC_DLOG(LS_ERROR) << "Failed to add source to mixer.";
+   }
+
+-  // Make sure playback is initialized; start playing if enabled.
+-  if (playout_enabled_) {
++  // Synchronous offline driver registers a real receiver without starting ADM.
++  if (playout_enabled_ && !synchronous_audit) {
+     auto* adm = config_.audio_device_module.get();
+     if (!adm->Playing()) {
+       if (adm->InitPlayout() == 0) {
+@@ -108,7 +189,7 @@
+   auto count = receiving_streams_.erase(stream);
+   RTC_DCHECK_EQ(1, count);
+   config_.audio_mixer->RemoveSource(stream->source());
+-  if (receiving_streams_.empty()) {
++  if (receiving_streams_.empty() && !synchronous_audit) {
+     config_.audio_device_module->StopPlayout();
+   }
+   UpdateNullAudioPollerState();
+@@ -224,9 +305,113 @@
+     null_audio_poller_.Stop();
+   }
+ }
++// This C ABI is present only in the temporary offline comparison framework.
++int DriveOfflinePlayout(int receive, const int16_t* far, const int16_t* near,
++                        size_t blocks, uint32_t capture_delay_ms, Frame* output) {
++  if (!audit_worker || !audit_state || !far || !near || !output ||
++      !blocks || blocks > 1000 || (receive != 0 && receive != 1)) {
++    return 1;
++  }
++  return audit_worker->BlockingCall([&] {
++    auto* adm = audit_state->audio_device_module();
++    if (adm->Playing() || adm->Recording() || !audit_state->audio_processing()) {
++      return 2;
++    }
++    SynchronousAudit audit_mode;
++    SimulatedClock clock(Timestamp::Seconds(1200));
++    auto env = CreateEnvironment(&clock);
++    LocalRtcpDiscard rtcp;
++    LocalSinkRegistry registry;
++    auto* worker = Thread::Current();
++    RtpStreamReceiverController controller(worker, worker, &registry);
++    DecodeWitness decoded;
++    PacketRouter packet_router;
++    std::unique_ptr<AudioReceiveStreamImpl> stream;
++    if (receive) {
++      AudioReceiveStreamInterface::Config config;
++      config.rtp.remote_ssrc = kSsrc;
++      config.rtcp_send_transport = &rtcp;
++      config.decoder_factory = CreateBuiltinAudioDecoderFactory();
++      config.decoder_map.emplace(kPayloadType, SdpAudioFormat("L16", kRate, 1));
++      stream = std::make_unique<AudioReceiveStreamImpl>(
++          env, &packet_router, nullptr, config,
++          scoped_refptr<webrtc::AudioState>(audit_state));
++      stream->RegisterWithTransport(&controller);
++      stream->SetSink(&decoded);
++      stream->Start();
++    }
++
++    int result = 0;
++    auto* transport = audit_state->audio_transport();
++    for (size_t index = 0; index < blocks; ++index) {
++      Frame& frame = output[index];
++      current_frame = &frame;
++      frame.simulated_us = clock.CurrentTime().us();
++      if (stream) {
++        RtpPacketReceived packet;
++        packet.SetSsrc(kSsrc);
++        packet.SetPayloadType(kPayloadType);
++        packet.SetSequenceNumber(kInitialSequence + index);
++        packet.SetTimestamp(kInitialTimestamp + index * kFrames);
++        packet.set_arrival_time(clock.CurrentTime());
++        auto* payload = packet.SetPayloadSize(kFrames * sizeof(int16_t));
++        for (size_t sample = 0; sample < kFrames; ++sample) {
++          const uint16_t bits = far[index * kFrames + sample];
++          payload[2 * sample] = bits >> 8;
++          payload[2 * sample + 1] = bits & 0xff;
++        }
++        frame.sent_timestamp = packet.Timestamp();
++        frame.sent_sequence = packet.SequenceNumber();
++        if (!controller.OnRtpPacket(packet)) {
++          result = 3;
++          break;
++        }
++      }
++
++      size_t rendered = 0;
++      if (transport->NeedMorePlayData(kFrames, sizeof(int16_t), 1, kRate,
++                                     frame.played, rendered, &frame.elapsed_ms,
++                                     &frame.ntp_ms) != 0 ||
++          rendered != kFrames) {
++        result = 4;
++        break;
++      }
++      uint32_t mic_level = 0;
++      if (transport->RecordedDataIsAvailable(
++              near + index * kFrames, kFrames, sizeof(int16_t), 1, kRate,
++              capture_delay_ms, 0, 0, false, mic_level,
++              clock.CurrentTime().ns()) != 0) {
++        result = 5;
++        break;
++      }
++      clock.AdvanceTimeMilliseconds(10);
++    }
++    current_frame = nullptr;
++    if (stream) {
++      stream->SetSink(nullptr);
++      stream->Stop();
++      stream->UnregisterFromTransport();
++      stream.reset();
++    }
++    if (!controller.IsEmpty() || adm->Playing() || adm->Recording()) {
++      return 6;
++    }
++    return result;
++  });
++}
++
+ }  // namespace internal
+
+ scoped_refptr<AudioState> AudioState::Create(const AudioState::Config& config) {
+   return make_ref_counted<internal::AudioState>(config);
+ }
+ }  // namespace webrtc
++
++extern "C" int AftelleOfflinePlayout(
++    int receive, const int16_t* far, const int16_t* near, size_t blocks,
++    uint32_t capture_delay_ms, webrtc::offline_playout_audit::Frame* output) {
++  return webrtc::internal::DriveOfflinePlayout(receive, far, near, blocks,
++                                              capture_delay_ms, output);
++}
++
++#pragma clang unsafe_buffer_usage end
+--- a/audio/audio_transport_impl.cc
++++ b/audio/audio_transport_impl.cc
+@@ -22,6 +22,8 @@
+ #include "api/audio/audio_mixer.h"
+ #include "api/audio/audio_view.h"
+ #include "audio/remix_resample.h"
++#include "aftelle_offline_playout_audit.h"
++#include <algorithm>
+ #include "audio/utility/audio_frame_operations.h"
+ #include "call/audio_sender.h"
+ #include "common_audio/resampler/include/push_resampler.h"
+@@ -240,6 +242,19 @@
+   *elapsed_time_ms = mixed_frame_.elapsed_time_ms_;
+   *ntp_time_ms = mixed_frame_.ntp_time_ms_;
+
++  if (auto* witness = offline_playout_audit::current_frame) {
++    witness->elapsed_ms = *elapsed_time_ms;
++    witness->ntp_ms = *ntp_time_ms;
++    witness->timestamp = mixed_frame_.timestamp_;
++    witness->mix_rate = mixed_frame_.sample_rate_hz_;
++    witness->mix_frames = mixed_frame_.samples_per_channel_;
++    witness->mix_muted = mixed_frame_.muted();
++    witness->mix_speech_type = mixed_frame_.speech_type_;
++    auto samples = mixed_frame_.data_view().data();
++    RTC_CHECK_LE(samples.size(), std::size(witness->mixed));
++    std::copy(samples.begin(), samples.end(), witness->mixed);
++  }
++
+   if (audio_processing_) {
+     const auto error =
+         ProcessReverseAudioFrame(audio_processing_, &mixed_frame_);
