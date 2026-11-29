@@ -26,14 +26,17 @@ struct LiveKitLabTests {
         precondition(cues == ["solo", "overlap", "recovery", "quiet", "stopping"])
         precondition(result.residentSHA256 == "SIMULATED")
         precondition(result.wav.count == 44 + 15 * 24_000 * 2)
+        precondition(result.beforeWAV.count == result.wav.count)
         precondition(result.evidence.status == .simulated)
         precondition(UUID(uuidString: result.evidence.runID) != nil)
         precondition(result.evidence.wavSHA256?.count == 64)
+        precondition(result.evidence.beforeWAVSHA256?.count == 64)
         precondition(result.evidence.helperSHA256 == nil && result.evidence.frameworkSHA256 == nil)
         let encoded = try JSONEncoder().encode(result.evidence)
         let record = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
         precondition(record?["schemaVersion"] as? Int == 1)
         precondition(record?["runID"] as? String == result.evidence.runID)
+        precondition(record?["beforeWAVSHA256"] as? String == result.evidence.beforeWAVSHA256)
 
         let run = Task {
             try await simulated.run(Data(), retainWAV: true) { _ in }

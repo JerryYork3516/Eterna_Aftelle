@@ -7,6 +7,7 @@ import Foundation
 final class NativeVoiceLiveKitLab {
     struct Result {
         let wav: Data
+        let beforeWAV: Data
         let residentSHA256: String
         let evidence: Evidence
     }
@@ -36,6 +37,7 @@ final class NativeVoiceLiveKitLab {
         var status: Status
         let residentSHA256: String
         var wavSHA256: String?
+        var beforeWAVSHA256: String? = nil
         let helperSHA256: String?
         let frameworkSHA256: String?
         let echoedRunIDVerified: Bool
@@ -136,6 +138,7 @@ final class NativeVoiceLiveKitLab {
         "fact_route_input": ["TinyUSB"],
         "fact_route_output": ["Mac_mini_speaker"],
         "fact_route_topology": ["direct", "shared_aggregate"],
+        "fact_capture_before_source": ["adm_input_mixer_pre_apm"],
         "fact_vp_pre_scope": ["running", "stopped"],
         "fact_vp_post_scope": ["running", "stopped"]
     ]
@@ -164,6 +167,10 @@ final class NativeVoiceLiveKitLab {
         "mixer_tap_rate": [
             "mixer_tap_rate", "channels", "frames", "nonzero_frames",
             "first_host_ticks", "first_frame_offset", "last_host_ticks", "last_frame_offset"
+        ],
+        "capture_before_rate": [
+            "capture_before_rate", "capture_before_frames", "capture_before_first_host_ticks",
+            "capture_before_first_frame_offset", "capture_post_first_callback_host_ticks", "trial_start_host_ticks"
         ]
     ]
     private nonisolated static let nativeFailures = [
@@ -199,6 +206,13 @@ final class NativeVoiceLiveKitLab {
         "native ADM start failed": "native_start_failed",
         "resident render-pre did not finish before quiet phase": "render_pre_incomplete",
         "did not collect a full 15 seconds of capture-post": "capture_post_incomplete",
+        "missing SDK input mixer for before-APM capture": "capture_before_source_missing",
+        "could not install passive ADM input mixer tap": "capture_before_tap_install_failed",
+        "could not remove passive ADM input mixer tap": "capture_before_tap_remove_failed",
+        "invalid ADM input mixer PCM or timestamp": "capture_before_format_or_time_invalid",
+        "ADM input mixer PCM is discontinuous": "capture_before_discontinuous",
+        "ADM input mixer PCM is nonfinite": "capture_before_nonfinite",
+        "did not collect a full 15 seconds of ADM input mixer PCM": "capture_before_incomplete",
         "missing render-pre, capture-post or time-qualified same-graph playback witness":
             "digital_path_witness_missing",
         "resident asset SHA-256 mismatch": "resident_digest_mismatch",
@@ -304,12 +318,13 @@ final class NativeVoiceLiveKitLab {
             let signal = makeSyntheticWAV()
             let evidence = Evidence(
                 runID: runID, status: .simulated, residentSHA256: "SIMULATED",
-                wavSHA256: Self.sha256(signal), helperSHA256: nil, frameworkSHA256: nil,
+                wavSHA256: Self.sha256(signal), beforeWAVSHA256: Self.sha256(signal),
+                helperSHA256: nil, frameworkSHA256: nil,
                 echoedRunIDVerified: false, phaseSequence: Self.phases, stopVerified: false,
                 childExitStatus: nil, childSignal: nil, facts: [:], failures: [],
                 redactedOutputLines: 0
             )
-            return Result(wav: signal, residentSHA256: "SIMULATED", evidence: evidence)
+            return Result(wav: signal, beforeWAV: signal, residentSHA256: "SIMULATED", evidence: evidence)
         }
 
         let folder = try makePrivateFolder()
@@ -384,9 +399,20 @@ final class NativeVoiceLiveKitLab {
             evidence.failures.append("capture_wav_invalid")
             throw TrialFailure(evidence: evidence)
         }
+        guard let before = try? Self.readRegularFile(capture.appendingPathExtension("pre.wav"),
+                                                     limit: 15 * 48_000 * 2 + 44),
+              case .label("adm_input_mixer_pre_apm")? = evidence.facts["fact_capture_before_source"],
+              case .integer(let beforeRate)? = evidence.facts["capture_before_rate"],
+              (8_000...48_000).contains(beforeRate),
+              case .integer(let beforeFrames)? = evidence.facts["capture_before_frames"],
+              beforeFrames == 15 * beforeRate, Self.isCompleteWAV(before, atRate: Int(beforeRate)) else {
+            evidence.failures.append("capture_before_wav_invalid")
+            throw TrialFailure(evidence: evidence)
+        }
         evidence.status = .completed
         evidence.wavSHA256 = Self.sha256(wav)
-        return Result(wav: wav, residentSHA256: evidence.residentSHA256, evidence: evidence)
+        evidence.beforeWAVSHA256 = Self.sha256(before)
+        return Result(wav: wav, beforeWAV: before, residentSHA256: evidence.residentSHA256, evidence: evidence)
     }
 
     func stopForTermination() async {
@@ -718,7 +744,7 @@ final class NativeVoiceLiveKitLab {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    private nonisolated static func isCompleteWAV(_ wav: Data) -> Bool {
+    private nonisolated static func isCompleteWAV(_ wav: Data, atRate expectedRate: Int? = nil) -> Bool {
         guard wav.count > 44, wav.prefix(4) == Data("RIFF".utf8),
               wav[8..<16] == Data("WAVEfmt ".utf8),
               wav[36..<40] == Data("data".utf8) else { return false }
@@ -727,7 +753,8 @@ final class NativeVoiceLiveKitLab {
         }
         let sampleRate = littleEndian(24..<28)
         let sampleBytes = sampleRate * 15 * 2
-        return (8_000...48_000).contains(sampleRate) && littleEndian(16..<20) == 16 &&
+        return (expectedRate == nil || expectedRate == sampleRate) &&
+            (8_000...48_000).contains(sampleRate) && littleEndian(16..<20) == 16 &&
             littleEndian(20..<22) == 1 && littleEndian(22..<24) == 1 &&
             littleEndian(28..<32) == sampleRate * 2 && littleEndian(32..<34) == 2 &&
             littleEndian(34..<36) == 16 && littleEndian(40..<44) == sampleBytes &&

@@ -403,6 +403,7 @@ private struct NativeVoiceSameFrameLabView: View {
     @State private var task: Task<Void, Never>?
     @State private var report: DiagnosticExport?
     @State private var wav: Data?
+    @State private var beforeWAV: Data?
     @State private var savedFolder: URL?
     @State private var saveStatus: SaveStatus = .idle
     @State private var status = "choose"
@@ -533,12 +534,14 @@ private struct NativeVoiceSameFrameLabView: View {
                 report = nil
             }
             wav = nil
+            beforeWAV = nil
         }
         .alert(String(localized: "nativeVoiceSameFrame.title"), isPresented: $consent) {
             Button(String(localized: "nativeVoiceAcousticLab.start")) {
                 guard task == nil, localStorageReady == true, !liveKitStartBlocked, let resident else { return }
                 report = nil
                 wav = nil
+                beforeWAV = nil
                 savedFolder = nil
                 saveStatus = .idle
                 status = "starting"
@@ -763,6 +766,7 @@ private extension NativeVoiceSameFrameLabView {
                 return
             }
             wav = result.wav
+            beforeWAV = result.beforeWAV
             report = export
             status = "finished"
         } catch let failure as NativeVoiceLiveKitLab.TrialFailure {
@@ -947,10 +951,17 @@ private extension NativeVoiceSameFrameLabView {
     private func export(_ report: DiagnosticExport) {
         guard saveStatus != .saving else { return }
         let audio = wav
+        let beforeAudio = beforeWAV
         guard (audio == nil) == (report.captureWAVSHA256 == nil) else {
             saveStatus = .failed
             return
         }
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        guard (beforeAudio == nil) == (report.liveKitEvidence?.beforeWAVSHA256 == nil) else {
+            saveStatus = .failed
+            return
+        }
+        #endif
         saveStatus = .saving
         Task {
             do {
@@ -958,11 +969,12 @@ private extension NativeVoiceSameFrameLabView {
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys]
                     return try AppController.saveSameFrameLocalExport(
-                        json: encoder.encode(report), wav: audio, runID: report.runID
+                        json: encoder.encode(report), wav: audio, beforeWAV: beforeAudio, runID: report.runID
                     )
                 }.value
                 savedFolder = directory
                 wav = nil
+                beforeWAV = nil
                 saveStatus = .saved
             } catch {
                 saveStatus = .failed

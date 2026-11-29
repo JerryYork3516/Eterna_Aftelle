@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mach/mach_time.h>
 #include <poll.h>
+#include <string>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -72,7 +74,8 @@ bool OwnerPresent(pid_t owner) { return owner > 1 && getppid() == owner; }
 bool Cancelled(pid_t owner) { return probe::interrupted || (owner && !OwnerPresent(owner)); }
 
 struct DevicePcm {
-  explicit DevicePcm(const std::vector<int16_t> &resident, pid_t uiOwner = 0) : uiOwner(uiOwner) {
+  explicit DevicePcm(const std::vector<int16_t> &resident, pid_t uiOwner = 0)
+      : uiOwner(uiOwner), beforeCapture(uiOwner ? scoreSeconds * maxCaptureRate : 0) {
     for (size_t i = 0; i < renderRates.size(); ++i) {
       render[i] = probe::ResampleFixture(resident, renderRates[i]);
     }
@@ -85,22 +88,36 @@ struct DevicePcm {
   }
 
   bool Cancelled() const { return ::Cancelled(uiOwner); }
+  bool BeforeComplete() const {
+    if (!uiOwner) return true;
+    const size_t rate = beforeRate;
+    return rate && beforeFrames == scoreSeconds * rate;
+  }
 
   const pid_t uiOwner;
   CallbackGate gate;
   std::array<std::vector<int16_t>, renderRates.size()> render;
   std::vector<int16_t> capture = std::vector<int16_t>(scoreSeconds * maxCaptureRate);
+  std::vector<int16_t> beforeCapture;
   std::atomic<const char *> fault{nullptr};
   std::atomic<bool> play{false};
   std::atomic<bool> endOfFixture{false};
   std::atomic<size_t> captureRate{0};
   std::atomic<size_t> captured{0};
+  std::atomic<size_t> beforeRate{0};
+  std::atomic<size_t> beforeFrames{0};
   std::atomic<int> observedInputVoiceProcessing{-1};
   bool statsDrained = false;
   size_t renderRate = 0;
   size_t rendered = 0;
   size_t renderBlocks = 0;
   size_t captureClipped = 0;
+  uint64_t trialHostTime = 0;
+  uint64_t firstPostCallbackHostTime = 0;
+  uint64_t firstBeforeHostTime = 0;
+  size_t firstBeforeOffset = 0;
+  AVAudioFramePosition nextBeforeSampleTime = 0;
+  AVAudioCommonFormat beforeFormat = AVAudioOtherFormat;
   size_t tapFrames = 0;
   size_t tapNonzeroFrames = 0;
   double tapRate = 0;
@@ -141,6 +158,7 @@ void SaveCapture(DevicePcm &pcm, const float *samples, size_t frames, size_t rat
   }
   pcm.captureRate = rate;
   const size_t offset = pcm.captured.load(std::memory_order_relaxed);
+  if (!offset && pcm.uiOwner) pcm.firstPostCallbackHostTime = mach_absolute_time();
   const size_t framesToCopy = std::min(frames, scoreSeconds * rate - offset);
   for (size_t frame = 0; frame < framesToCopy; ++frame) {
     const float sample = samples[frame];
@@ -150,6 +168,58 @@ void SaveCapture(DevicePcm &pcm, const float *samples, size_t frames, size_t rat
     pcm.capture[offset + frame] = static_cast<int16_t>(std::lround(bounded));
   }
   pcm.captured.store(offset + framesToCopy, std::memory_order_release);
+}
+
+void ObserveBeforeCapture(DevicePcm &pcm, AVAudioPCMBuffer *buffer, AVAudioTime *time) {
+  CallbackLease lease(pcm.gate);
+  if (!lease || pcm.BeforeComplete()) return;
+
+  AVAudioFormat *format = buffer.format;
+  const double sampleRate = format.sampleRate;
+  const size_t frames = buffer.frameLength;
+  const AVAudioCommonFormat sampleFormat = format.commonFormat;
+  const bool floatingPoint = sampleFormat == AVAudioPCMFormatFloat32;
+  const auto *list = buffer.audioBufferList;
+  if (!frames || frames > 65536 || format.channelCount != 1 ||
+      (!floatingPoint && sampleFormat != AVAudioPCMFormatInt16) || !std::isfinite(sampleRate) ||
+      sampleRate < 8000 || sampleRate > maxCaptureRate || std::floor(sampleRate) != sampleRate ||
+      list->mNumberBuffers != 1 || list->mBuffers[0].mNumberChannels != 1 || !list->mBuffers[0].mData ||
+      list->mBuffers[0].mDataByteSize < frames * (floatingPoint ? sizeof(float) : sizeof(int16_t)) ||
+      !time.isHostTimeValid || !time.hostTime || !time.isSampleTimeValid || time.sampleRate != sampleRate) {
+    return pcm.Fail("invalid ADM input mixer PCM or timestamp");
+  }
+  const size_t rate = static_cast<size_t>(sampleRate);
+  const size_t offset = pcm.beforeFrames;
+  size_t start = 0;
+  if (!offset) {
+    if (time.hostTime < pcm.trialHostTime) {
+      const double before = [AVAudioTime secondsForHostTime:pcm.trialHostTime - time.hostTime] * rate;
+      if (before >= frames) return;
+      start = static_cast<size_t>(std::ceil(before));
+      if (start == frames) return;
+    }
+    pcm.beforeRate = rate;
+    pcm.beforeFormat = sampleFormat;
+    pcm.firstBeforeHostTime = time.hostTime;
+    pcm.firstBeforeOffset = start;
+  } else if (pcm.beforeRate != rate || pcm.beforeFormat != sampleFormat ||
+             time.sampleTime != pcm.nextBeforeSampleTime) {
+    return pcm.Fail("ADM input mixer PCM is discontinuous");
+  }
+  pcm.nextBeforeSampleTime = time.sampleTime + static_cast<AVAudioFramePosition>(frames);
+  const size_t count = std::min(frames - start, scoreSeconds * rate - offset);
+  const auto *samples = list->mBuffers[0].mData;
+  if (floatingPoint) {
+    for (size_t frame = 0; frame < count; ++frame) {
+      const float sample = static_cast<const float *>(samples)[start + frame];
+      if (!std::isfinite(sample)) return pcm.Fail("ADM input mixer PCM is nonfinite");
+      pcm.beforeCapture[offset + frame] = static_cast<int16_t>(
+          std::lround(std::clamp(sample * 32768.0f, -32768.0f, 32767.0f)));
+    }
+  } else {
+    std::copy_n(static_cast<const int16_t *>(samples) + start, count, pcm.beforeCapture.data() + offset);
+  }
+  pcm.beforeFrames.store(offset + count, std::memory_order_release);
 }
 
 template <typename Sample>
@@ -284,6 +354,7 @@ bool StandardMicMode() {
   probe_route::Format _format;
   AVAudioEngine *_engine;
   AVAudioNode *_mixer;
+  AVAudioMixerNode *_inputMixer;
   id _changeObserver;
   dispatch_queue_t _routeQueue;
   AudioObjectPropertyListenerBlock _routeListener;
@@ -294,6 +365,7 @@ bool StandardMicMode() {
   unsigned _stopped;
   unsigned _released;
   BOOL _tapped;
+  BOOL _inputTapped;
 }
 
 - (instancetype)initWithPcm:(std::shared_ptr<DevicePcm>)pcm target:(probe_route::Target)target {
@@ -334,7 +406,14 @@ bool StandardMicMode() {
     const bool voiceProcessing = ((AVAudioInputNode *)source).isVoiceProcessingEnabled;
     int unseen = -1;
     _pcm->observedInputVoiceProcessing.compare_exchange_strong(unseen, voiceProcessing);
-    if (!voiceProcessing && destination && format.channelCount == 1 && format.sampleRate > 0) return 0;
+    if (!voiceProcessing && destination && format.channelCount == 1 && format.sampleRate > 0) {
+      if (!_pcm->uiOwner) return 0;
+      if ([destination isKindOfClass:AVAudioMixerNode.class] &&
+          context[kLKRTCAudioEngineInputMixerNodeKey] == destination && !_inputMixer) {
+        _inputMixer = (AVAudioMixerNode *)destination;
+        return 0;
+      }
+    }
   }
   _pcm->Fail("unexpected or VP-enabled ADM capture graph");
   return rejectGraph;
@@ -376,6 +455,29 @@ bool StandardMicMode() {
   } @catch (NSException *exception) {
     _pcm->Fail("could not install passive ADM mixer tap");
     return rejectGraph;
+  }
+  if (pcm->uiOwner) {
+    @try {
+      if (!_inputMixer) {
+        pcm->Fail("missing SDK input mixer for before-APM capture");
+        return rejectGraph;
+      }
+      // This bus already feeds the SDK sink. Observe it without changing connections or format.
+      const double rate = [_inputMixer outputFormatForBus:0].sampleRate;
+      if (!std::isfinite(rate) || rate < 8000 || rate > maxCaptureRate) {
+        pcm->Fail("invalid ADM input mixer PCM or timestamp");
+        return rejectGraph;
+      }
+      const auto inputTapFrames = static_cast<AVAudioFrameCount>(std::ceil(rate * 0.01));
+      [_inputMixer installTapOnBus:0 bufferSize:inputTapFrames format:nil
+                             block:^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
+        ObserveBeforeCapture(*pcm, buffer, time);
+      }];
+      _inputTapped = YES;
+    } @catch (NSException *exception) {
+      pcm->Fail("could not install passive ADM input mixer tap");
+      return rejectGraph;
+    }
   }
   _changeObserver = [NSNotificationCenter.defaultCenter
       addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:nil
@@ -454,10 +556,18 @@ bool StandardMicMode() {
       _tapped = NO;
     } @catch (NSException *exception) {
       _pcm->Fail("could not remove passive mixer tap");
-      return;
     }
   }
-  _mixer = nil;
+  if (!_tapped) _mixer = nil;
+  if (_inputTapped) {
+    @try {
+      [_inputMixer removeTapOnBus:0];
+      _inputTapped = NO;
+    } @catch (NSException *exception) {
+      _pcm->Fail("could not remove passive ADM input mixer tap");
+    }
+  }
+  if (!_inputTapped) _inputMixer = nil;
 }
 
 - (NSInteger)audioDeviceModule:(LKRTCAudioDeviceModule *)adm
@@ -496,7 +606,7 @@ bool StandardMicMode() {
 }
 
 - (BOOL)finishStop:(BOOL)started {
-  const bool clear = !_engine.isRunning && !_tapped && !_changeObserver && !_routeListeners &&
+  const bool clear = !_engine.isRunning && !_tapped && !_inputTapped && !_changeObserver && !_routeListeners &&
                      _created == _released && (!started || _stopped == 1);
   if (!_engine.isRunning) {
     [self releaseObservation];
@@ -689,6 +799,7 @@ bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *
   [observer printHardwareWitness];
   const auto start = Clock::now();
   auto nextRouteCheck = start + 100ms;
+  pcm.trialHostTime = mach_absolute_time();
   if (!pcm.gate.Arm()) return false;
   Cue(pcm, "solo", "开始。现在请独自持续朗读。");
   bool recovering = false;
@@ -713,8 +824,13 @@ bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *
       Cue(pcm, "quiet", "请停止讲话，保持安静。");
     }
     const size_t rate = pcm.captureRate;
-    if (elapsed >= 15s && rate && pcm.captured == scoreSeconds * rate) return [observer validateLive];
-    if (elapsed >= 15500ms) return FailMessage("did not collect a full 15 seconds of capture-post");
+    if (elapsed >= 15s && rate && pcm.captured == scoreSeconds * rate && pcm.BeforeComplete()) {
+      return [observer validateLive];
+    }
+    if (elapsed >= 15500ms) {
+      return FailMessage(pcm.BeforeComplete() ? "did not collect a full 15 seconds of capture-post" :
+                         "did not collect a full 15 seconds of ADM input mixer PCM");
+    }
     std::this_thread::sleep_for(5ms);
   }
   return false;
@@ -805,7 +921,7 @@ bool EvidenceComplete(const DevicePcm &pcm) {
   return rate != renderRates.end() && pcm.rendered == pcm.render[rate - renderRates.begin()].size() &&
       pcm.captureRate && pcm.captured == scoreSeconds * pcm.captureRate &&
       pcm.tapNonzeroFrames >= pcm.tapRate / 10 && pcm.firstTapHostTime &&
-      pcm.lastTapHostTime > pcm.firstTapHostTime;
+      pcm.lastTapHostTime > pcm.firstTapHostTime && pcm.BeforeComplete();
 }
 
 void ReportPcmWitness(const DevicePcm &pcm) {
@@ -818,6 +934,16 @@ void ReportPcmWitness(const DevicePcm &pcm) {
               pcm.tapRate, pcm.tapChannels, pcm.tapFrames, pcm.tapNonzeroFrames,
               static_cast<unsigned long long>(pcm.firstTapHostTime), pcm.firstTapOffset,
               static_cast<unsigned long long>(pcm.lastTapHostTime), pcm.lastTapOffset);
+  if (pcm.uiOwner) {
+    std::puts("fact_capture_before_source=adm_input_mixer_pre_apm");
+    std::printf("capture_before_rate=%zu capture_before_frames=%zu capture_before_first_host_ticks=%llu "
+                "capture_before_first_frame_offset=%zu capture_post_first_callback_host_ticks=%llu "
+                "trial_start_host_ticks=%llu\n",
+                pcm.beforeRate.load(), pcm.beforeFrames.load(),
+                static_cast<unsigned long long>(pcm.firstBeforeHostTime), pcm.firstBeforeOffset,
+                static_cast<unsigned long long>(pcm.firstPostCallbackHostTime),
+                static_cast<unsigned long long>(pcm.trialHostTime));
+  }
 }
 
 bool TestPcm() {
@@ -842,6 +968,39 @@ bool TestPcm() {
   return pcm.gate.Drained() && !pcm.fault && pcm.captured == 8 && pcm.capture[2] == 1200 &&
       pcm.tapFrames == 8 && pcm.tapNonzeroFrames == 5 && pcm.firstTapHostTime == 321 &&
       pcm.firstTapOffset == 1 && pcm.lastTapOffset == 5;
+}
+
+bool TestBeforeCapture() {
+  DevicePcm pcm({0}, getppid());
+  constexpr double rate = 48000;
+  AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
+  AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:8];
+  buffer.frameLength = 8;
+  const std::array<float, 8> samples{0.0f, 0.0f, 0.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f};
+  std::copy(samples.begin(), samples.end(), buffer.floatChannelData[0]);
+  const uint64_t host = [AVAudioTime hostTimeForSeconds:1];
+  pcm.trialHostTime = host + [AVAudioTime hostTimeForSeconds:2.5 / rate];
+  if (!pcm.gate.Arm()) return false;
+  ObserveBeforeCapture(pcm, buffer, [[AVAudioTime alloc] initWithHostTime:host sampleTime:100 atRate:rate]);
+  if (pcm.fault || pcm.beforeFrames != 5 || pcm.firstBeforeOffset != 3 || pcm.firstBeforeHostTime != host ||
+      pcm.beforeCapture[0] != -32768 || pcm.beforeCapture[1] != 16384 || pcm.beforeCapture[2] != 32767) {
+    return false;
+  }
+  ObserveBeforeCapture(pcm, buffer, [[AVAudioTime alloc] initWithHostTime:host + 5000 sampleTime:108 atRate:rate]);
+  if (pcm.fault || pcm.beforeFrames != 13) return false;
+  ObserveBeforeCapture(pcm, buffer, [[AVAudioTime alloc] initWithHostTime:host + 10000 sampleTime:117 atRate:rate]);
+  if (!pcm.fault || pcm.beforeFrames != 13 || pcm.BeforeComplete() || !pcm.gate.Drained()) return false;
+
+  DevicePcm intPcm({0}, getppid());
+  AVAudioFormat *intFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
+                                                              sampleRate:rate channels:1 interleaved:YES];
+  AVAudioPCMBuffer *intBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:intFormat frameCapacity:8];
+  intBuffer.frameLength = 8;
+  std::fill_n(intBuffer.int16ChannelData[0], 8, int16_t{-2345});
+  intPcm.trialHostTime = host;
+  if (!intPcm.gate.Arm()) return false;
+  ObserveBeforeCapture(intPcm, intBuffer, [[AVAudioTime alloc] initWithHostTime:host sampleTime:100 atRate:rate]);
+  return !intPcm.fault && intPcm.beforeFrames == 8 && intPcm.beforeCapture[7] == -2345;
 }
 
 bool TestRollback() {
@@ -912,7 +1071,7 @@ int SelfTest() {
       HasDeviceAuthorization(5, ui) || !HasDeviceAuthorization(6, ui) || !IsCanonicalUuid(ui[5]) ||
       IsCanonicalUuid("01234567-89AB-CDEF-0123-456789ABCDEG") || IsCanonicalUuid("01234567-89AB") ||
       !TestUIAuthorization() ||
-      !TestRollback() || !TestPcm() || !probe_wave::SelfTest()) {
+      !TestRollback() || !TestPcm() || !TestBeforeCapture() || !probe_wave::SelfTest()) {
     FailMessage("device harness self-test");
     return 1;
   }
@@ -960,10 +1119,12 @@ int RunDevice(int argc, const char *argv[]) {
   }
 
   const char *error = nullptr;
+  const std::string captureBeforePath = ui ? std::string(argv[4]) + ".pre.wav" : "";
   std::vector<int16_t> resident;
   probe_route::Target target;
   if (!probe_wave::LoadResident(argv[3], resident, error) ||
       !probe_wave::CheckCapturePath(argv[4], error) ||
+      (ui && !probe_wave::CheckCapturePath(captureBeforePath.c_str(), error)) ||
       !probe_route::SelectDefaults(target, error)) {
     FailMessage(error);
     return 1;
@@ -1001,6 +1162,11 @@ int RunDevice(int argc, const char *argv[]) {
   }
   if (pcm->Cancelled()) return 130;
   if (!probe_wave::WriteCapture(argv[4], pcm->capture.data(), pcm->captured, pcm->captureRate, error)) {
+    FailMessage(error);
+    return 1;
+  }
+  if (ui && !probe_wave::WriteCapture(captureBeforePath.c_str(), pcm->beforeCapture.data(),
+                                     pcm->beforeFrames, pcm->beforeRate, error)) {
     FailMessage(error);
     return 1;
   }

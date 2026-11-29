@@ -78,6 +78,7 @@ nonisolated struct NativeVoiceSameFrameCapture {
 nonisolated enum NativeVoiceSameFrameFiles {
     static let folderName = "same-frame-exports"
     static let wavName = "capture.wav"
+    static let beforeWAVName = "capture-before.wav"
     static let jsonName = "diagnostics.json"
 
     static func trialName(_ runID: UUID) -> String {
@@ -104,7 +105,7 @@ nonisolated enum NativeVoiceSameFrameFiles {
         try removeStaging(probe, opened: descriptor, in: folder)
     }
 
-    static func publish(json: Data, wav: Data?, runID: UUID, in folder: Int32) throws {
+    static func publish(json: Data, wav: Data?, beforeWAV: Data? = nil, runID: UUID, in folder: Int32) throws {
         let staging = ".saving-" + UUID().uuidString
         let directory = try createStaging(staging, in: folder)
         defer { Darwin.close(directory) }
@@ -114,6 +115,9 @@ nonisolated enum NativeVoiceSameFrameFiles {
             try write(json, as: jsonName, in: directory)
             if let wav {
                 try write(wav, as: wavName, in: directory)
+            }
+            if let beforeWAV {
+                try write(beforeWAV, as: beforeWAVName, in: directory)
             }
             let destination = trialName(runID)
             guard fsync(directory) == 0,
@@ -172,7 +176,7 @@ nonisolated enum NativeVoiceSameFrameFiles {
         guard fstat(opened, &expected) == 0, fstatat(folder, name, &actual, AT_SYMLINK_NOFOLLOW) == 0,
               actual.st_dev == expected.st_dev, actual.st_ino == expected.st_ino
         else { throw CocoaError(.fileWriteNoPermission) }
-        for fileName in [wavName, jsonName] {
+        for fileName in [wavName, beforeWAVName, jsonName] {
             if unlinkat(opened, fileName, 0) != 0, errno != ENOENT {
                 throw currentError()
             }

@@ -735,8 +735,8 @@
 
 "nativeVoiceSameFrame.liveKitTitle" = "LiveKitWebRTC · Software AEC3";
 "nativeVoiceSameFrame.liveKitSimulation" = "LiveKitWebRTC · Interaction simulation";
-"nativeVoiceSameFrame.liveKitRetain" = "Retain the 15-second software AEC3 microphone recording";
-"nativeVoiceSameFrame.liveKitConsent" = "Start a 15-second local microphone and speaker trial. The probe temporarily stages the recording in a private folder on this Mac. Select Save after the trial to keep the WAV and technical record.";
+"nativeVoiceSameFrame.liveKitRetain" = "Retain 15-second microphone recordings before and after processing";
+"nativeVoiceSameFrame.liveKitConsent" = "Start a 15-second local microphone and speaker trial. The probe temporarily stages both microphone recordings in a private folder on this Mac. Select Save after the trial to keep both WAVs and the technical record.";
 "nativeVoiceSameFrame.liveKitSimulationConsent" = "Exercise the trial prompts and stop control with simulated events and a synthetic recording.";
 "nativeVoiceSameFrame.liveKitOverlap" = "The resident is playing. Keep speaking.";
 "nativeVoiceSameFrame.liveKitRecovery" = "The resident is finishing. Keep speaking until the stop prompt.";
