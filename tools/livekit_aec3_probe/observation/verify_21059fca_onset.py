@@ -31,6 +31,7 @@ FOCUS = (4.144, 4.224)  # AEC3 capture coordinates, selected after reviewing the
 PHONE_BAND = (300, 1400)
 PHONE_ANCHORS = ((0.3, 3.7), (8.15, 10.8))
 TRAINING_WINDOWS = ((1.35, 3.77), (8.10, 10.75))
+PLAYOUT_OFFSETS_SECONDS = (-0.5, 0.5)  # Playback reference time minus capture time.
 PCM_FIELDS = {"ingress": 3, "linear_e": 4, "selected": 5, "suppressed": 7}
 TRACE_RECORD = np.dtype([
     ("begin", "<i8"), ("end", "<i8"), ("epoch", "<u8"), ("host", "<i8"),
@@ -232,12 +233,14 @@ def measure_band(band, phone, stages, far):
         offsets = [i * TRACE_RATE // 50 for i in range(-25, 26) if abs(i) >= 4]
         wrong_shift = max(abs(correlation(predicted[focus.start + offset:focus.stop + offset],
                                           samples["ingress"])) for offset in offsets)
+        playout_peak = match(predicted, ref, FOCUS, PLAYOUT_OFFSETS_SECONDS, 0.006)
         fits.append({
             "training_window_seconds": train,
             "ingress_ncc": correlation(near, samples["ingress"]),
             "wrong_shift_max_abs_ncc": wrong_shift,
             "time_reversed_abs_ncc": abs(correlation(near[::-1], samples["ingress"])),
-            "actual_playout_max_abs_ncc": abs(match(predicted, ref, FOCUS, (-0.040, 0.180), 0.006)["ncc"]),
+            "actual_playout_max_abs_ncc": abs(playout_peak["ncc"]),
+            "actual_playout_peak_offset_seconds": playout_peak["offset_seconds"],
             "phone_correlated_level_dbfs": projected,
             "phone_correlated_suppression_delta_db": projected["suppressed"] - projected["selected"],
         })
