@@ -145,7 +145,15 @@ class Scope {
       ++records_->dropped;
       return;
     }
-    auto& record = records_->records[records_->count++];
+    // Start validates the caller's fixed C ABI array. This lane owns the index.
+#if defined(__clang__)
+#pragma clang unsafe_buffer_usage begin
+#endif
+    const auto lane = std::span(records_->records, records_->capacity);
+#if defined(__clang__)
+#pragma clang unsafe_buffer_usage end
+#endif
+    auto& record = lane[records_->count++];
     record.sample_begin = begin;
     record.sample_end = end;
     record.epoch = epoch;
@@ -157,8 +165,9 @@ class Scope {
     record.count = static_cast<uint32_t>(pcm.size());
     record.band = band;
     record.channel = channel;
-    auto* const written = std::copy(pcm.begin(), pcm.end(), record.samples);
-    std::fill(written, record.samples + AFTELLE_AEC3_PAYLOAD, 0.f);
+    const auto samples = std::span(record.samples);
+    const auto written = std::copy(pcm.begin(), pcm.end(), samples.begin());
+    std::fill(written, samples.end(), 0.f);
   }
 
   int64_t frame_begin = 0;

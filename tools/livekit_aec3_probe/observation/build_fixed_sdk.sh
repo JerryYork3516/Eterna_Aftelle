@@ -35,6 +35,14 @@ export TMPDIR="$root/tmp"
 export DEPOT_TOOLS_UPDATE=0
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1
 
+bootstrap_depot_python() {
+    if [[ ! -s $depot/python3_bin_reldir.txt ]]; then
+        # The pinned gclient uses vpython. The GN wrapper also needs this separate Python bootstrap.
+        bash -c 'source "$1/bootstrap_python3"; bootstrap_python3' _ "$depot"
+    fi
+    [[ -s $depot/python3_bin_reldir.txt ]] || die 'The pinned depot_tools Python bootstrap did not finish.'
+}
+
 if [[ $mode == sync && ! -d $builder ]]; then
     gh api "repos/webrtc-sdk/webrtc-build/tarball/$builder_revision" > "$root/build.tar.gz"
     mkdir "$builder"
@@ -54,6 +62,7 @@ if [[ $mode == sync ]]; then
         git -C "$depot" checkout --detach FETCH_HEAD
     fi
     [[ $(git -C "$depot" rev-parse HEAD) == "$depot_revision" ]] || die 'depot_tools revision changed.'
+    bootstrap_depot_python
     python3 "$builder/scripts/build.py" sync apple --no-history --work-dir "$work" --commit "$revision" \
         2>&1 | tee "$root/source-sync.log"
     [[ $(git -C "$src" rev-parse HEAD) == "$revision" ]] || die 'Resolved WebRTC revision is wrong.'
@@ -64,6 +73,7 @@ fi
 [[ $(git -C "$src" rev-parse HEAD) == "$revision" &&
    $(git -C "$depot" rev-parse HEAD) == "$depot_revision" ]] || die 'Run sync before building.'
 [[ -f $work/_source/webrtc/.sync_stamp.json ]] || die 'Dependency sync did not finish.'
+bootstrap_depot_python
 python3 - "$work/_source/webrtc/.sync_stamp.json" "$revision" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding='utf-8') as file:

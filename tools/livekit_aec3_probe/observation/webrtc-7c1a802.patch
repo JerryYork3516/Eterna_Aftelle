@@ -80,6 +80,7 @@
            capture_.applied_input_volume_changed, capture_buffer);
      }
  
++    const bool trace_fullband_buffer = trace && capture_.capture_fullband_audio;
 +    auto record_capture_boundary = [&](AftelleAec3Kind kind) {
 +      if (!trace) {
 +        return;
@@ -88,8 +89,7 @@
 +      flags |= submodules_.post_filter ? AFTELLE_AEC3_POST_FILTER_PRESENT : 0;
 +      flags |= submodules_.capture_post_processor
 +                   ? AFTELLE_AEC3_CAPTURE_POST_PRESENT : 0;
-+      flags |= capture_.capture_fullband_audio
-+                   ? AFTELLE_AEC3_FULLBAND_BUFFER : 0;
++      flags |= trace_fullband_buffer ? AFTELLE_AEC3_FULLBAND_BUFFER : 0;
 +      flags |= submodule_states_.CaptureMultiBandProcessingPresent() &&
 +                       SampleRateSupportsMultiBand(
 +                           capture_nonlocked_.capture_processing_format.sample_rate_hz())
