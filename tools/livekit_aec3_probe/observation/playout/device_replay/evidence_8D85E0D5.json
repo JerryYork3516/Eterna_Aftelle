@@ -1,0 +1,48 @@
+{
+  "run_label": "8D85E0D5",
+  "result": "CONSISTENT_FOR_RUN",
+  "capture_device_runs": 1,
+  "additional_device_runs": 0,
+  "livekit_webrtc": "150.7871.08",
+  "webrtc_revision": "7c1a802ab4e0d74f28ee997678346b3e753ef42a",
+  "reference_alignment": {
+    "selection_input": "AEC3 render reference only",
+    "calibration_activation_block_zero_based": 301,
+    "calibration_first_nonzero_reference_call_zero_based": 400,
+    "actual_first_nonzero_reference_call_zero_based": 401,
+    "locked_activation_block_zero_based": 302,
+    "transport_fitted_parameters": [],
+    "records_compared": 3020,
+    "float_samples_compared": 483200,
+    "different_records": 0
+  },
+  "playout": {
+    "transport_records": 1511,
+    "transport_returned_frames": 725280,
+    "transport_vs_locked_replay_different_samples": 0,
+    "source_records": 1416,
+    "transport_vs_source_compared_frames": 724992,
+    "transport_vs_source_different_samples": 0,
+    "mixer_records": 125,
+    "source_vs_mixer_compared_frames": 720000,
+    "source_vs_mixer_different_samples": 0,
+    "active_interval_source_frames": [
+      192978,
+      372813
+    ],
+    "extra_silent_source_frames": 4992,
+    "queued_silent_transport_tail_frames": 288,
+    "clock_association": {
+      "aec_to_transport_return_min_ns": 7875,
+      "aec_to_transport_return_max_ns": 104709,
+      "mixer_boundaries": 125,
+      "shared_source_boundaries": 32,
+      "mixer_minus_source_host_us_min": -0.19791666666666666,
+      "mixer_minus_source_host_us_max": 2.4583333333333335,
+      "mixer_minus_source_host_us_first": 0.0,
+      "mixer_minus_source_host_us_last": -0.041666666666666664
+    }
+  },
+  "physical_clock_alignment": "UNKNOWN",
+  "formal_test3": "BLOCKED"
+}
