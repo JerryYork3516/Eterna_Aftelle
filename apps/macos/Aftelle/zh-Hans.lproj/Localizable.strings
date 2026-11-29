@@ -737,6 +737,7 @@
 "nativeVoiceSameFrame.liveKitSimulation" = "LiveKitWebRTC · 模拟交互";
 "nativeVoiceSameFrame.liveKitRetain" = "保留处理前后各 15 秒的麦克风录音";
 "nativeVoiceSameFrame.liveKitConsent" = "开始一次 15 秒本地麦克风和扬声器实验。处理前后的两份录音暂存在本机私有目录。实验完成后，只有点击保存才会保留两份 WAV 和技术记录。";
+"nativeVoiceSameFrame.liveKitObservationConsent" = "开始一次 15 秒本地麦克风和扬声器实验。两份录音和 AEC3 内部音频及技术记录暂存在本机私有目录。实验完成后，只有点击保存才会保留这些文件。";
 "nativeVoiceSameFrame.liveKitSimulationConsent" = "用合成事件检查实验提示和停止控制。此次模拟使用合成录音。";
 "nativeVoiceSameFrame.liveKitOverlap" = "居民正在播放。请继续讲话。";
 "nativeVoiceSameFrame.liveKitRecovery" = "居民播放即将结束。请继续讲话，等待停止提示。";

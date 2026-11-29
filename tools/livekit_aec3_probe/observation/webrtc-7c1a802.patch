@@ -1,0 +1,431 @@
+--- a/modules/audio_processing/audio_processing_impl.cc
++++ b/modules/audio_processing/audio_processing_impl.cc
+@@ -38,6 +38,8 @@
+ #include "common_audio/audio_converter.h"
+ #include "common_audio/include/audio_util.h"
+ #include "modules/audio_processing/aec3/echo_canceller3.h"
++
++#include "modules/audio_processing/aec3/aftelle_trace_internal.h"
+ #include "modules/audio_processing/aec_dump/aec_dump_factory.h"
+ #include "modules/audio_processing/agc/agc_manager_direct.h"
+ #include "modules/audio_processing/agc/gain_control.h"
+@@ -71,6 +73,16 @@
+       return err;           \
+     }                       \
+   } while (0)
++
++extern "C" __attribute__((visibility("default"), used))
++int AftelleAec3ObservationStart(AftelleAec3Observation* observation) {
++  return webrtc::aftelle_trace::Start(observation);
++}
++
++extern "C" __attribute__((visibility("default"), used))
++int AftelleAec3ObservationStop(AftelleAec3Observation* observation) {
++  return webrtc::aftelle_trace::Stop(observation);
++}
+ 
+ namespace webrtc {
+ 
+@@ -481,6 +493,10 @@
+           InputVolumeStatsReporter::InputVolumeType::kApplied),
+       recommended_input_volume_stats_reporter_(
+           InputVolumeStatsReporter::InputVolumeType::kRecommended) {
++  if (aftelle_trace::Bind(this)) {
++    config_.echo_canceller.export_linear_aec_output = true;
++  }
++
+   RTC_LOG(LS_INFO) << "Injected APM submodules:"
+                       "\nEcho control factory: "
+                    << !!echo_control_factory_
+@@ -605,6 +621,19 @@
+   InitializePreProcessor();
+   InitializeCaptureLevelsAdjuster();
+ 
++  if (aftelle_trace::IsOwner(this)) {
++    aftelle_trace::Scope trace(this, aftelle_trace::Lane::kCapture,
++                               TimeNanos(), /*frame=*/false);
++    uint32_t flags = 0;
++    flags |= capture_.linear_aec_output
++                 ? AFTELLE_AEC3_LINEAR_OUTPUT_CONFIGURED : 0;
++    flags |= submodules_.high_pass_filter ? AFTELLE_AEC3_HIGH_PASS_PRESENT : 0;
++    flags |= submodules_.post_filter ? AFTELLE_AEC3_POST_FILTER_PRESENT : 0;
++    flags |= submodules_.capture_post_processor
++                 ? AFTELLE_AEC3_CAPTURE_POST_PRESENT : 0;
++    aftelle_trace::ResetEpoch(flags, proc_sample_rate_hz());
++  }
++
+   if (aec_dump_) {
+     aec_dump_->WriteInitMessage(formats_.api_format, TimeUTCMillis());
+   }
+@@ -718,6 +747,9 @@
+       config_.capture_level_adjustment != config.capture_level_adjustment;
+ 
+   config_ = config;
++  if (aftelle_trace::IsOwner(this)) {
++    config_.echo_canceller.export_linear_aec_output = true;
++  }
+ 
+   if (aec_config_changed) {
+     InitializeEchoController();
+@@ -1228,6 +1260,8 @@
+ }
+ 
+ int AudioProcessingImpl::ProcessCaptureStreamLocked() {
++  aftelle_trace::Scope trace(this, aftelle_trace::Lane::kCapture,
++                             aftelle_trace::IsOwner(this) ? TimeNanos() : 0);
+   EmptyQueuedRenderAudioLocked();
+   HandleCaptureRuntimeSettings();
+   DenormalDisabler denormal_disabler;
+@@ -1421,13 +1455,43 @@
+           capture_.applied_input_volume_changed, capture_buffer);
+     }
+ 
++    auto record_capture_boundary = [&](AftelleAec3Kind kind) {
++      if (!trace) {
++        return;
++      }
++      uint32_t flags = 0;
++      flags |= submodules_.post_filter ? AFTELLE_AEC3_POST_FILTER_PRESENT : 0;
++      flags |= submodules_.capture_post_processor
++                   ? AFTELLE_AEC3_CAPTURE_POST_PRESENT : 0;
++      flags |= capture_.capture_fullband_audio
++                   ? AFTELLE_AEC3_FULLBAND_BUFFER : 0;
++      flags |= submodule_states_.CaptureMultiBandProcessingPresent() &&
++                       SampleRateSupportsMultiBand(
++                           capture_nonlocked_.capture_processing_format.sample_rate_hz())
++                   ? AFTELLE_AEC3_BAND_MERGE : 0;
++      flags |= submodules_.noise_suppressor ? AFTELLE_AEC3_NS_PRESENT : 0;
++      flags |= submodules_.gain_control ? AFTELLE_AEC3_GC1_PRESENT : 0;
++      flags |= submodules_.gain_controller2 ? AFTELLE_AEC3_GC2_PRESENT : 0;
++      const auto frames = capture_buffer->num_frames();
++      for (size_t ch = 0; ch < capture_buffer->num_channels(); ++ch) {
++        aftelle_trace::Frame(
++            kind, std::span<const float>(capture_buffer->channels_const()[ch], frames),
++            static_cast<uint32_t>(frames * 100), flags,
++            submodules_.echo_controller ? -aftelle_trace::kBlockSamples : 0,
++            0, static_cast<uint32_t>(ch));
++      }
++    };
++
++    record_capture_boundary(AFTELLE_AEC3_PRE_POST_FILTER);
+     if (submodules_.post_filter) {
+       submodules_.post_filter->Process(*capture_buffer);
+     }
++    record_capture_boundary(AFTELLE_AEC3_CAPTURE_POST_INPUT);
+ 
+     if (submodules_.capture_post_processor) {
+       submodules_.capture_post_processor->Process(capture_buffer);
+     }
++    record_capture_boundary(AFTELLE_AEC3_CAPTURE_POST_OUTPUT);
+ 
+     capture_output_rms_.Analyze(std::span<const float>(
+         capture_buffer->channels_const()[0],
+@@ -1619,6 +1683,8 @@
+ 
+   // TODO(peah): Perform the queuing inside QueueRenderAudiuo().
+   if (submodules_.echo_controller) {
++    aftelle_trace::Scope trace(this, aftelle_trace::Lane::kRender,
++                               aftelle_trace::IsOwner(this) ? TimeNanos() : 0);
+     submodules_.echo_controller->AnalyzeRender(render_buffer);
+   }
+ 
+@@ -1878,6 +1944,12 @@
+         multichannel_config_to_use =
+             EchoCanceller3Config::CreateDefaultMultichannelConfig();
+       }
++      if (aftelle_trace::IsOwner(this)) {
++        config_to_use.filter.export_linear_aec_output = true;
++        if (multichannel_config_to_use) {
++          multichannel_config_to_use->filter.export_linear_aec_output = true;
++        }
++      }
+       submodules_.echo_controller = std::make_unique<EchoCanceller3>(
+           env_, config_to_use, multichannel_config_to_use,
+           submodules_.neural_residual_echo_estimator.get(),
+--- a/modules/audio_processing/aec3/BUILD.gn
++++ b/modules/audio_processing/aec3/BUILD.gn
+@@ -21,6 +21,8 @@
+     "aec3_fft.cc",
+     "aec_state.cc",
+     "aec_state.h",
++    "aftelle_trace.h",
++    "aftelle_trace_internal.h",
+     "alignment_mixer.cc",
+     "alignment_mixer.h",
+     "api_call_jitter_metrics.cc",
+--- a/modules/audio_processing/aec3/echo_canceller3.cc
++++ b/modules/audio_processing/aec3/echo_canceller3.cc
+@@ -8,6 +8,8 @@
+  *  be found in the AUTHORS file in the root of the source tree.
+  */
+ #include "modules/audio_processing/aec3/echo_canceller3.h"
++
++#include "modules/audio_processing/aec3/aftelle_trace_internal.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -736,7 +738,20 @@
+     high_pass_filter_->Process(&render_queue_input_frame_[0]);
+   }
+ 
+-  static_cast<void>(render_transfer_queue_->Insert(&render_queue_input_frame_));
++  if (aftelle_trace::current_scope) {
++    for (size_t band = 0; band < num_bands_; ++band) {
++      for (size_t ch = 0; ch < num_channels_; ++ch) {
++        aftelle_trace::Frame(AFTELLE_AEC3_RENDER_FRAME,
++                             render_queue_input_frame_[band][ch], 16000,
++                             high_pass_filter_ ? AFTELLE_AEC3_HIGH_PASS_PRESENT : 0,
++                             0, static_cast<uint32_t>(band), static_cast<uint32_t>(ch));
++      }
++    }
++  }
++  if (!render_transfer_queue_->Insert(&render_queue_input_frame_)) {
++    aftelle_trace::Frame(AFTELLE_AEC3_RENDER_QUEUE, {}, 16000,
++                         AFTELLE_AEC3_RENDER_QUEUE_REJECTED);
++  }
+ }
+ 
+ std::atomic<int> EchoCanceller3::instance_count_(0);
+@@ -909,6 +924,23 @@
+ 
+   data_dumper_->DumpWav("aec3_capture_input", capture_lower_band, 16000, 1);
+ 
++  auto record_frame = [](AftelleAec3Kind kind, const AudioBuffer& buffer,
++                         int64_t offset) {
++    if (!aftelle_trace::current_scope) {
++      return;
++    }
++    for (size_t ch = 0; ch < buffer.num_channels(); ++ch) {
++      for (size_t band = 0; band < buffer.num_bands(); ++band) {
++        aftelle_trace::Frame(
++            kind, std::span<const float>(buffer.split_bands_const(ch)[band],
++                                         buffer.num_frames_per_band()),
++            16000, 0, offset, static_cast<uint32_t>(band),
++            static_cast<uint32_t>(ch));
++      }
++    }
++  };
++
++  record_frame(AFTELLE_AEC3_CAPTURE_FRAME_INPUT, *capture, 0);
+   EmptyRenderQueue();
+ 
+   ProcessCaptureFrameContent(
+@@ -934,6 +966,12 @@
+       linear_output_framer_.get(), &output_framer_, block_processor_.get(),
+       linear_output_block_.get(), &capture_block_);
+ 
++  record_frame(AFTELLE_AEC3_CAPTURE_FRAME_OUTPUT, *capture,
++               -aftelle_trace::kBlockSamples);
++  if (linear_output) {
++    record_frame(AFTELLE_AEC3_LINEAR_FRAME, *linear_output,
++                 -aftelle_trace::kBlockSamples);
++  }
+   data_dumper_->DumpWav("aec3_capture_output", AudioBuffer::kSplitBandSize,
+                         &capture->split_bands(0)[0][0], 16000, 1);
+ }
+@@ -974,8 +1012,10 @@
+     // Report render call in the metrics.
+     api_call_metrics_.ReportRenderCall();
+ 
+-    if (multichannel_content_detector_.UpdateDetection(
+-            render_queue_output_frame_)) {
++    const bool reinitialize = multichannel_content_detector_.UpdateDetection(
++        render_queue_output_frame_);
++    aftelle_trace::BeginDrainedRenderFrame(reinitialize);
++    if (reinitialize) {
+       // Reinitialize the AEC when proper stereo is detected.
+       Initialize();
+     }
+--- a/modules/audio_processing/aec3/echo_remover.cc
++++ b/modules/audio_processing/aec3/echo_remover.cc
+@@ -8,6 +8,8 @@
+  *  be found in the AUTHORS file in the root of the source tree.
+  */
+ #include "modules/audio_processing/aec3/echo_remover.h"
++
++#include "modules/audio_processing/aec3/aftelle_trace_internal.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -472,7 +474,37 @@
+                     Y2, subtractor_output);
+ 
+   // Choose the linear output.
+-  const auto& Y_fft = aec_state_.UseLinearFilterOutput() ? E : Y;
++  const bool use_linear_for_suppression = aec_state_.UseLinearFilterOutput();
++  const auto& Y_fft = use_linear_for_suppression ? E : Y;
++  if (aftelle_trace::current_scope) {
++    const uint32_t flags =
++        (use_linear_for_suppression ? AFTELLE_AEC3_SELECTED_E : 0) |
++        (capture_output_used_ ? AFTELLE_AEC3_SUPPRESSION_APPLIED : 0);
++    for (size_t ch = 0; ch < num_capture_channels_; ++ch) {
++      aftelle_trace::Block(AFTELLE_AEC3_LINEAR_BLOCK, e[ch], 0, 0, 0,
++                           static_cast<uint32_t>(ch));
++      if (!capture_output_used_) {
++        continue;
++      }
++      auto input = use_linear_for_suppression
++                       ? std::span<const float>(e[ch])
++                       : std::span<const float>(y->View(/*band=*/0, ch));
++      aftelle_trace::Block(AFTELLE_AEC3_SUPPRESSION_INPUT, input, flags, 0, 0,
++                           static_cast<uint32_t>(ch));
++      std::array<float, 2 * kFftLengthBy2Plus1> fft;
++      std::copy(Y_fft[ch].re.begin(), Y_fft[ch].re.end(), fft.begin());
++      std::copy(Y_fft[ch].im.begin(), Y_fft[ch].im.end(),
++                fft.begin() + kFftLengthBy2Plus1);
++      aftelle_trace::SuppressionFft(fft, flags, static_cast<uint32_t>(ch));
++    }
++    for (int band = 0; band < x.NumBands(); ++band) {
++      for (int ch = 0; ch < x.NumChannels(); ++ch) {
++        aftelle_trace::Block(AFTELLE_AEC3_ALIGNED_RENDER, x.View(band, ch),
++                             0, 0, static_cast<uint32_t>(band),
++                             static_cast<uint32_t>(ch));
++      }
++    }
++  }
+ 
+   data_dumper_->DumpWav("aec3_output_linear",
+                         y->View(/*band=*/0, /*channel=*/0), 16000, 1);
+@@ -528,6 +560,20 @@
+ 
+     suppression_filter_.ApplyGain(comfort_noise, high_band_comfort_noise, G,
+                                   high_bands_gain, Y_fft, y);
++    if (aftelle_trace::current_scope) {
++      const uint32_t flags =
++          AFTELLE_AEC3_SUPPRESSION_APPLIED |
++          (use_linear_for_suppression ? AFTELLE_AEC3_SELECTED_E : 0);
++      for (int band = 0; band < y->NumBands(); ++band) {
++        for (int ch = 0; ch < y->NumChannels(); ++ch) {
++          aftelle_trace::Block(AFTELLE_AEC3_SUPPRESSION_OUTPUT, y->View(band, ch),
++                               flags, aftelle_trace::current_scope->block_begin -
++                                          aftelle_trace::kBlockSamples,
++                               static_cast<uint32_t>(band),
++                               static_cast<uint32_t>(ch));
++        }
++      }
++    }
+ 
+   } else {
+     G.fill(0.f);
+--- a/modules/audio_processing/aec3/block_processor.cc
++++ b/modules/audio_processing/aec3/block_processor.cc
+@@ -8,6 +8,8 @@
+  *  be found in the AUTHORS file in the root of the source tree.
+  */
+ #include "modules/audio_processing/aec3/block_processor.h"
++
++#include "modules/audio_processing/aec3/aftelle_trace_internal.h"
+ 
+ #include <atomic>
+ #include <cstddef>
+@@ -109,6 +111,17 @@
+   RTC_DCHECK_EQ(NumBandsForRate(sample_rate_hz_), capture_block->NumBands());
+ 
+   capture_call_counter_++;
++  aftelle_trace::BeginCaptureBlock();
++  if (aftelle_trace::current_scope) {
++    for (int band = 0; band < capture_block->NumBands(); ++band) {
++      for (int ch = 0; ch < capture_block->NumChannels(); ++ch) {
++        aftelle_trace::Block(AFTELLE_AEC3_CAPTURE_BLOCK_INPUT,
++                             capture_block->View(band, ch), 0, 0,
++                             static_cast<uint32_t>(band), static_cast<uint32_t>(ch));
++      }
++    }
++  }
++  uint32_t observation_flags = 0;
+ 
+   data_dumper_->DumpRaw("aec3_processblock_call_order",
+                         static_cast<int>(BlockProcessorApiCall::kCapture));
+@@ -120,12 +133,14 @@
+     if (!capture_properly_started_) {
+       capture_properly_started_ = true;
+       render_buffer_->Reset();
++      observation_flags |= AFTELLE_AEC3_START_RESET;
+       if (delay_controller_)
+         delay_controller_->Reset(true);
+     }
+   } else {
+     // If no render data has yet arrived, do not process the capture signal.
+     render_buffer_->HandleSkippedCaptureProcessing();
++    aftelle_trace::Block(AFTELLE_AEC3_DELAY, {}, AFTELLE_AEC3_RENDER_NOT_READY, -1);
+     return;
+   }
+ 
+@@ -135,6 +150,7 @@
+ 
+   if (render_event_ == RenderDelayBuffer::BufferingEvent::kRenderOverrun &&
+       render_properly_started_) {
++    observation_flags |= AFTELLE_AEC3_RENDER_OVERRUN;
+     echo_path_variability.delay_change =
+         EchoPathVariability::DelayAdjustment::kBufferFlush;
+     if (delay_controller_)
+@@ -150,7 +166,11 @@
+   RenderDelayBuffer::BufferingEvent buffer_event =
+       render_buffer_->PrepareCaptureProcessing();
+   // Reset the delay controller at render buffer underrun.
++  if (buffer_event == RenderDelayBuffer::BufferingEvent::kApiCallSkew) {
++    observation_flags |= AFTELLE_AEC3_RENDER_API_SKEW;
++  }
+   if (buffer_event == RenderDelayBuffer::BufferingEvent::kRenderUnderrun) {
++    observation_flags |= AFTELLE_AEC3_RENDER_UNDERRUN;
+     if (delay_controller_)
+       delay_controller_->Reset(false);
+   }
+@@ -169,9 +189,11 @@
+         *capture_block);
+ 
+     if (estimated_delay_) {
++      observation_flags |= AFTELLE_AEC3_DELAY_VALID;
+       bool delay_change =
+           render_buffer_->AlignFromDelay(estimated_delay_->delay);
+       if (delay_change) {
++        observation_flags |= AFTELLE_AEC3_DELAY_CHANGED;
+         LoggingSeverity log_level =
+             config_.delay.log_warning_on_delay_changes ? LS_WARNING : LS_INFO;
+         RTC_LOG_V(log_level) << "Delay changed to " << estimated_delay_->delay
+@@ -182,9 +204,20 @@
+     }
+ 
+     echo_path_variability.clock_drift = delay_controller_->HasClockdrift();
+-
++    if (echo_path_variability.clock_drift) {
++      observation_flags |= AFTELLE_AEC3_CLOCK_DRIFT;
++    }
+   } else {
+     render_buffer_->AlignFromExternalDelay();
++    observation_flags |= AFTELLE_AEC3_EXTERN_DELAY;
++    if (render_buffer_->HasReceivedBufferDelay()) {
++      observation_flags |= AFTELLE_AEC3_DELAY_VALID;
++    }
++  }
++
++  if (aftelle_trace::current_scope) {
++    aftelle_trace::Block(AFTELLE_AEC3_DELAY, {}, observation_flags,
++                         static_cast<int64_t>(render_buffer_->Delay()));
+   }
+ 
+   // Remove the echo from the capture signal.
+@@ -206,6 +239,23 @@
+                         block.View(/*band=*/0, /*channel=*/0), 16000, 1);
+ 
+   render_event_ = render_buffer_->Insert(block);
++  if (aftelle_trace::current_scope) {
++    uint32_t flags = 0;
++    if (render_event_ == RenderDelayBuffer::BufferingEvent::kRenderOverrun) {
++      flags |= AFTELLE_AEC3_RENDER_OVERRUN;
++    }
++    if (render_event_ == RenderDelayBuffer::BufferingEvent::kApiCallSkew) {
++      flags |= AFTELLE_AEC3_RENDER_API_SKEW;
++    }
++    for (int band = 0; band < block.NumBands(); ++band) {
++      for (int ch = 0; ch < block.NumChannels(); ++ch) {
++        aftelle_trace::RenderBlock(block.View(band, ch), flags,
++                                   static_cast<int64_t>(render_event_),
++                                   static_cast<uint32_t>(band), static_cast<uint32_t>(ch));
++      }
++    }
++    aftelle_trace::EndRenderBlock();
++  }
+ 
+   metrics_.UpdateRender(render_event_ !=
+                         RenderDelayBuffer::BufferingEvent::kNone);

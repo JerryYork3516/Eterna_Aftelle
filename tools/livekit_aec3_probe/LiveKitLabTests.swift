@@ -27,6 +27,7 @@ struct LiveKitLabTests {
         precondition(result.residentSHA256 == "SIMULATED")
         precondition(result.wav.count == 44 + 15 * 24_000 * 2)
         precondition(result.beforeWAV.count == result.wav.count)
+        precondition(result.observation == nil && result.evidence.observationSHA256 == nil)
         precondition(result.evidence.status == .simulated)
         precondition(UUID(uuidString: result.evidence.runID) != nil)
         precondition(result.evidence.wavSHA256?.count == 64)

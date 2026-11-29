@@ -8,6 +8,7 @@ final class NativeVoiceLiveKitLab {
     struct Result {
         let wav: Data
         let beforeWAV: Data
+        let observation: Data?
         let residentSHA256: String
         let evidence: Evidence
     }
@@ -38,6 +39,7 @@ final class NativeVoiceLiveKitLab {
         let residentSHA256: String
         var wavSHA256: String?
         var beforeWAVSHA256: String? = nil
+        var observationSHA256: String? = nil
         let helperSHA256: String?
         let frameworkSHA256: String?
         let echoedRunIDVerified: Bool
@@ -217,7 +219,10 @@ final class NativeVoiceLiveKitLab {
             "digital_path_witness_missing",
         "resident asset SHA-256 mismatch": "resident_digest_mismatch",
         "capture path is unavailable for exclusive creation": "capture_output_unavailable",
-        "capture write failed": "capture_write_failed"
+        "capture write failed": "capture_write_failed",
+        "same-image observation attachment failed": "observation_attachment_failed",
+        "observation drain or record capacity failed": "observation_drain_or_capacity_failed",
+        "observation export failed": "observation_export_failed"
     ]
 
     private let probeDir: URL
@@ -229,6 +234,10 @@ final class NativeVoiceLiveKitLab {
     private var operationFinished: [CheckedContinuation<Void, Never>] = []
 
     var isSimulation: Bool { mode == .simulation }
+    var recordsNativeObservation: Bool {
+        !isSimulation && FileManager.default.isReadableFile(
+            atPath: probeDir.appendingPathComponent("observation-build.txt").path)
+    }
     var canStart: Bool {
         !terminating && !operationInProgress &&
             (isSimulation || (mode == .oneDeviceRun && !consumedAuthorization))
@@ -324,7 +333,8 @@ final class NativeVoiceLiveKitLab {
                 childExitStatus: nil, childSignal: nil, facts: [:], failures: [],
                 redactedOutputLines: 0
             )
-            return Result(wav: signal, beforeWAV: signal, residentSHA256: "SIMULATED", evidence: evidence)
+            return Result(wav: signal, beforeWAV: signal, observation: nil,
+                          residentSHA256: "SIMULATED", evidence: evidence)
         }
 
         let folder = try makePrivateFolder()
@@ -409,10 +419,24 @@ final class NativeVoiceLiveKitLab {
             evidence.failures.append("capture_before_wav_invalid")
             throw TrialFailure(evidence: evidence)
         }
+        let observation: Data?
+        if recordsNativeObservation {
+            let trace = capture.appendingPathExtension("observation.bin")
+            guard let bytes = try? Self.readRegularFile(trace, limit: 16 + 1_984 * (90_000 + 8_000)),
+                  Self.isCompleteObservation(bytes) else {
+                evidence.failures.append("observation_invalid")
+                throw TrialFailure(evidence: evidence)
+            }
+            observation = bytes
+            evidence.observationSHA256 = Self.sha256(bytes)
+        } else {
+            observation = nil
+        }
         evidence.status = .completed
         evidence.wavSHA256 = Self.sha256(wav)
         evidence.beforeWAVSHA256 = Self.sha256(before)
-        return Result(wav: wav, beforeWAV: before, residentSHA256: evidence.residentSHA256, evidence: evidence)
+        return Result(wav: wav, beforeWAV: before, observation: observation,
+                      residentSHA256: evidence.residentSHA256, evidence: evidence)
     }
 
     func stopForTermination() async {
@@ -742,6 +766,17 @@ final class NativeVoiceLiveKitLab {
 
     private nonisolated static func sha256(_ bytes: Data) -> String {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func isCompleteObservation(_ bytes: Data) -> Bool {
+        guard bytes.count >= 16 else { return false }
+        let header = (0..<4).map { index in
+            bytes[(4 * index)..<(4 * index + 4)].enumerated().reduce(0) {
+                $0 | (Int($1.element) << (8 * $1.offset))
+            }
+        }
+        return header[0] == 1 && header[1] == 1_984 && (1...90_000).contains(header[2]) &&
+            (1...8_000).contains(header[3]) && bytes.count == 16 + header[1] * (header[2] + header[3])
     }
 
     private nonisolated static func isCompleteWAV(_ wav: Data, atRate expectedRate: Int? = nil) -> Bool {

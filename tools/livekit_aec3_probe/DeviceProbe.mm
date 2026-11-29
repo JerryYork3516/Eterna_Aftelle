@@ -3,6 +3,9 @@
 #include "DeviceRoute.h"
 #include "ProbeSupport.h"
 #include "WaveFile.h"
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+#include "observation/ObservationCapture.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1079,7 +1082,7 @@ int SelfTest() {
   return 0;
 }
 
-int RunDevice(int argc, const char *argv[]) {
+int RunDevice(int argc, const char *argv[], const char *sdkImage) {
   using probe::interrupted;
   if (argc == 1 && std::strcmp(argv[0], "--device-self-test") == 0) return SelfTest();
   if (std::strcmp(argv[0], "--ui-preflight") == 0) {
@@ -1097,6 +1100,12 @@ int RunDevice(int argc, const char *argv[]) {
   }
 
   const bool ui = std::strcmp(argv[0], "--device-ui") == 0;
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+  if (!ui) {
+    FailMessage("observed SDK requires the single-use DEBUG application gate");
+    return 64;
+  }
+#endif
   if (!HasDeviceAuthorization(argc, argv) || (!ui && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)))) {
     FailMessage("device mode requires both authorization flags and absolute paths; Terminal mode also requires a tty");
     return 64;
@@ -1120,6 +1129,13 @@ int RunDevice(int argc, const char *argv[]) {
 
   const char *error = nullptr;
   const std::string captureBeforePath = ui ? std::string(argv[4]) + ".pre.wav" : "";
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+  const std::string observationPath = std::string(argv[4]) + ".observation.bin";
+  if (!probe_wave::CheckCapturePath(observationPath.c_str(), error)) {
+    FailMessage(error);
+    return 1;
+  }
+#endif
   std::vector<int16_t> resident;
   probe_route::Target target;
   if (!probe_wave::LoadResident(argv[3], resident, error) ||
@@ -1144,8 +1160,21 @@ int RunDevice(int argc, const char *argv[]) {
 
   auto pcm = std::make_shared<DevicePcm>(resident, owner);
   if (pcm->Cancelled()) return 130;
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+  probe::ObservationCapture observation(90000, 8000);
+  if (!observation.Attach(sdkImage)) {
+    FailMessage("same-image observation attachment failed");
+    return 1;
+  }
+#endif
   if (!ui) std::puts("15 秒试验即将开始。看到提示再讲话，Ctrl-C 取消。");
   const bool qualified = RunHardware(target, pcm);
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+  if (!observation.Detach()) {
+    FailMessage("observation drain or record capacity failed");
+    return 1;
+  }
+#endif
   const bool evidenceComplete = qualified && EvidenceComplete(*pcm);
   if (ui) {
     const int inputVp = pcm->observedInputVoiceProcessing;
@@ -1170,6 +1199,12 @@ int RunDevice(int argc, const char *argv[]) {
     FailMessage(error);
     return 1;
   }
+#ifdef AFTELLE_AEC3_LAB_OBSERVATION
+  if (!observation.Write(observationPath.c_str())) {
+    FailMessage("observation export failed");
+    return 1;
+  }
+#endif
   if (ui) std::puts("device_result=completed");
   else std::puts("试验结束。本机录音已保存，可回听。");
   return 0;
@@ -1180,6 +1215,6 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     if (argc < 3) return 64;
     if (!probe::InitializeProcess(argv[1])) return 1;
-    return RunDevice(argc - 2, argv + 2);
+    return RunDevice(argc - 2, argv + 2, argv[1]);
   }
 }

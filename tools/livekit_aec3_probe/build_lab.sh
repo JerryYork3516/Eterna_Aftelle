@@ -4,8 +4,8 @@ umask 077
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-if [[ -z "${LIVEKIT_WEBRTC_ARCHIVE:-}" ]]; then
-  echo 'Set LIVEKIT_WEBRTC_ARCHIVE to the local fixed release ZIP.' >&2
+if [[ -z "${LIVEKIT_WEBRTC_ARCHIVE:-}" && -z "${AFTELLE_OBSERVED_SDK:-}" ]]; then
+  echo 'Set LIVEKIT_WEBRTC_ARCHIVE to the fixed release ZIP or AFTELLE_OBSERVED_SDK to the rebuilt observed SDK.' >&2
   exit 64
 fi
 

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "record": "2026-11-29 independently authorized DEBUG paired double-talk capture",
+  "livekit_webrtc_package": "150.7871.08",
+  "webrtc_revision": "7c1a802ab4e0d74f28ee997678346b3e753ef42a",
+  "exact_historical_aftelle_source_commit_or_tree_digest": "UNKNOWN",
+  "sha256": {
+    "app_debug_binary": "cec3c4379f7e362f0406428feeb030777e78d650efe50f154263086986d6171c",
+    "helper": "e8c9d9e54c3d33cfbd3ca0fd159ee8150754cc789b381e82d49a213cbfec81e6",
+    "signed_framework": "590d45386438a208b6bd182fb9dd882e5cc5e53282951221176f62d2b6107931",
+    "capture_before": "094314f5e0a0fb6d54da81a2edd269f57092ff6e92911291ad20e5f756f369d3",
+    "capture_post": "46638d27e80b464e7c6ff5fc839cd45ba8027aec60497231e18354ce0e238786",
+    "resident_fixture": "774e450ce1ff92402051f89ae4fcd537d74367deff9c2f92670ba0f6637d47ea"
+  },
+  "binary_evidence": "The original application debug dylib, helper and signed framework files match the original run diagnostics. The application launch executable is a different file. A later build cannot identify the original source tree.",
+  "capture": {
+    "same_run_binding": "Application and helper run identifiers matched, then both WAV hashes were bound to the completed record.",
+    "sample_rate_hz": 48000,
+    "channels": 1,
+    "encoding": "PCM16",
+    "samples_each": 720000,
+    "before": "Passive SDK ADM input mixer observation checked timestamp and sample-time continuity, with the initial mixer callback trimmed to the trial host-time boundary.",
+    "before_initial_buffer_trim_samples": 890,
+    "after": "The application retained the output of the APM capture-post delegate starting at its first admitted callback. The probe required fixed 10 ms mono blocks and the target sample count. Independent capture-post sample timestamp continuity was UNKNOWN.",
+    "end": "Both bounded streams reached 720000 samples before validated stop, ADM release, and drain of admitted callbacks. Individual final sample host timestamps were UNKNOWN.",
+    "physical_sample_start_end_difference": "UNKNOWN",
+    "native_start_status": 0,
+    "native_stop_status": 0,
+    "phase_sequence": ["solo", "overlap", "recovery", "quiet", "stopping"],
+    "capture_post_clipped_samples": 0
+  },
+  "configuration_readback": {
+    "input": "TinyUSB",
+    "output": "Mac mini built-in speakers",
+    "topology": "shared aggregate; both physical members matched the defaults",
+    "microphone_mode": "Standard",
+    "before_and_after_native_start": {
+      "aec3": true,
+      "factory_software_aec3": true,
+      "platform_vp_active": false,
+      "platform_vp_requested": false,
+      "platform_vp_allowed": false,
+      "independent_ns": false,
+      "independent_gc1": false,
+      "independent_gc2": false,
+      "extra_hpf_readback": false
+    },
+    "field_trials": "UNKNOWN",
+    "linear_candidate_and_selected_suppressor_input": "UNKNOWN",
+    "actual_internal_render_and_delay_selection": "UNKNOWN"
+  },
+  "analysis": {
+    "script": "analyze_paired_capture.py",
+    "file_delay_samples_before_and_after_resident_playback": [840, 840],
+    "file_delay_ms_before_and_after_resident_playback": [17.5, 17.5],
+    "normalized_waveform_peaks": [0.9897, 0.9913],
+    "wrong_shift_max_abs_peaks": [0.2186, 0.3143],
+    "time_reversal_abs_peaks": [0.0260, 0.0305],
+    "resident_band_hz": [1200, 3000],
+    "resident_full_projection_pre_and_post_dbfs": [-29.17, -40.51],
+    "resident_burst_projection_pre_and_post_dbfs": [-25.39, -28.95],
+    "resident_burst_post_time_seconds": [5.929, 6.629],
+    "nearend_witness_before_time_seconds": [7.05, 7.20],
+    "nearend_witness_band_hz": [110, 150],
+    "nearend_witness_pre_and_post_dbfs": [-24.62, -66.95],
+    "limit": "File lag does not measure AEC reference alignment or physical delay. The narrowband witness does not describe overall speech attenuation. Reference projections are not full ERLE."
+  }
+}
