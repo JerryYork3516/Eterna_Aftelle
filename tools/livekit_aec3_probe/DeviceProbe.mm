@@ -26,6 +26,7 @@ constexpr size_t maxCaptureRate = 48000;
 constexpr std::array<size_t, 4> renderRates{8000, 16000, 32000, 48000};
 constexpr NSInteger rejectGraph = -7702;
 constexpr char uiStartLine[] = "start-authorized-local-recording\n";
+constexpr char uiMicLine[] = "request-microphone-permission-only\n";
 constexpr std::array<AudioObjectPropertyAddress, 2> defaultRouteProperties{{
     {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
     {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
@@ -68,6 +69,8 @@ class CallbackLease {
 
 bool OwnerPresent(pid_t owner) { return owner > 1 && getppid() == owner; }
 
+bool Cancelled(pid_t owner) { return probe::interrupted || (owner && !OwnerPresent(owner)); }
+
 struct DevicePcm {
   explicit DevicePcm(const std::vector<int16_t> &resident, pid_t uiOwner = 0) : uiOwner(uiOwner) {
     for (size_t i = 0; i < renderRates.size(); ++i) {
@@ -81,7 +84,7 @@ struct DevicePcm {
     fault.compare_exchange_strong(expected, error);
   }
 
-  bool Cancelled() const { return probe::interrupted || (uiOwner && !OwnerPresent(uiOwner)); }
+  bool Cancelled() const { return ::Cancelled(uiOwner); }
 
   const pid_t uiOwner;
   CallbackGate gate;
@@ -92,6 +95,8 @@ struct DevicePcm {
   std::atomic<bool> endOfFixture{false};
   std::atomic<size_t> captureRate{0};
   std::atomic<size_t> captured{0};
+  std::atomic<int> observedInputVoiceProcessing{-1};
+  bool statsDrained = false;
   size_t renderRate = 0;
   size_t rendered = 0;
   size_t renderBlocks = 0;
@@ -325,9 +330,12 @@ bool StandardMicMode() {
                         engine:(AVAudioEngine *)engine configureInputFromSource:(AVAudioNode *)source
                  toDestination:(AVAudioNode *)destination withFormat:(AVAudioFormat *)format
                        context:(NSDictionary *)context {
-  if (engine == _engine && [source isKindOfClass:[AVAudioInputNode class]] &&
-      !((AVAudioInputNode *)source).isVoiceProcessingEnabled && destination &&
-      format.channelCount == 1 && format.sampleRate > 0) return 0;
+  if (engine == _engine && [source isKindOfClass:[AVAudioInputNode class]]) {
+    const bool voiceProcessing = ((AVAudioInputNode *)source).isVoiceProcessingEnabled;
+    int unseen = -1;
+    _pcm->observedInputVoiceProcessing.compare_exchange_strong(unseen, voiceProcessing);
+    if (!voiceProcessing && destination && format.channelCount == 1 && format.sampleRate > 0) return 0;
+  }
   _pcm->Fail("unexpected or VP-enabled ADM capture graph");
   return rejectGraph;
 }
@@ -400,6 +408,15 @@ bool StandardMicMode() {
               "platform_vp=off mic_mode=Standard\n",
               _target.input, _format.inputRate, _format.inputChannels,
               _target.output, _format.outputRate, _format.outputChannels);
+  if (_pcm->uiOwner) {
+    // validateLive just checked the actual I/O units, live defaults, and Standard Mic Mode.
+    std::printf("fact_route_input=TinyUSB\nfact_route_output=Mac_mini_speaker\n"
+                "fact_route_input_default_match=1\nfact_route_output_default_match=1\n"
+                "fact_hw_input_rate_hz=%.0f\nfact_hw_input_channels=%u\n"
+                "fact_hw_output_rate_hz=%.0f\nfact_hw_output_channels=%u\n"
+                "fact_standard_mic_mode=1\n",
+                _format.inputRate, _format.inputChannels, _format.outputRate, _format.outputChannels);
+  }
 }
 
 - (BOOL)validateLive {
@@ -494,17 +511,32 @@ bool FailMessage(const char *message) {
 }
 
 bool HasDeviceAuthorization(int argc, const char *argv[]) {
-  return argc == 5 && (std::strcmp(argv[0], "--device") == 0 || std::strcmp(argv[0], "--device-ui") == 0) &&
-      std::strcmp(argv[1], "--authorize-device") == 0 &&
+  const bool terminal = argc == 5 && std::strcmp(argv[0], "--device") == 0;
+  const bool ui = argc == 6 && std::strcmp(argv[0], "--device-ui") == 0;
+  return (terminal || ui) && std::strcmp(argv[1], "--authorize-device") == 0 &&
       std::strcmp(argv[2], "--standard-mic-mode") == 0 && argv[3][0] == '/' && argv[4][0] == '/';
 }
 
-bool ReadUIAuthorization(int fd, pid_t owner) {
+bool IsCanonicalUuid(const char *value) {
+  if (std::strlen(value) != 36) return false;
+  for (size_t i = 0; i < 36; ++i) {
+    const char ch = value[i];
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (ch != '-') return false;
+    } else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <size_t N>
+bool ReadUIAuthorization(int fd, pid_t owner, const char (&token)[N]) {
   struct stat info{};
   if (!OwnerPresent(owner) || fstat(fd, &info) != 0 || !S_ISFIFO(info.st_mode)) return false;
 
   // Read the complete one-line message. The extra byte detects a trailing payload.
-  std::array<char, sizeof(uiStartLine)> received{};
+  std::array<char, N> received{};
   size_t length = 0;
   const auto deadline = Clock::now() + 5s;
   while (!probe::interrupted && OwnerPresent(owner) && Clock::now() < deadline) {
@@ -517,9 +549,9 @@ bool ReadUIAuthorization(int fd, pid_t owner) {
     const ssize_t count = read(fd, received.data() + length, received.size() - length);
     if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
     if (count < 0) return false;
-    if (count == 0) return length == sizeof(uiStartLine) - 1 && !probe::interrupted && OwnerPresent(owner);
+    if (count == 0) return length == N - 1 && !Cancelled(owner);
     length += static_cast<size_t>(count);
-    if (length == received.size() || std::memcmp(received.data(), uiStartLine, length) != 0) return false;
+    if (length == received.size() || std::memcmp(received.data(), token, length) != 0) return false;
   }
   return false;
 }
@@ -571,25 +603,44 @@ int RunUIPreflight(const char *residentPath, const char *capturePath) {
   return 0;
 }
 
-bool WaitForMicAuthorization() {
+bool WaitForMicAuthorization(pid_t owner = 0) {
+  if (Cancelled(owner)) return false;
   const auto status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
   if (status == AVAuthorizationStatusAuthorized) return true;
   if (status != AVAuthorizationStatusNotDetermined) {
     return FailMessage("macOS denied microphone access for this launch context");
   }
 
-  std::puts("请在 macOS 授权面板确认麦克风权限。等待期间不会打开设备流。");
+  if (!owner) std::puts("请在 macOS 授权面板确认麦克风权限。等待期间不会打开设备流。");
+  if (Cancelled(owner)) return false;
   auto response = std::make_shared<std::atomic<int>>(0);
   [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
     response->store(granted ? 1 : -1);
   }];
   const auto deadline = Clock::now() + 60s;
-  while (!probe::interrupted && !response->load() && Clock::now() < deadline) {
+  while (!Cancelled(owner) && !response->load() && Clock::now() < deadline) {
     std::this_thread::sleep_for(50ms);
   }
-  return (!probe::interrupted && response->load() == 1 &&
+  return (!Cancelled(owner) && response->load() == 1 &&
           [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized) ||
       FailMessage("microphone authorization was not granted or timed out");
+}
+
+int RunUIMicRequest() {
+  const auto owner = getppid();
+  if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    FailMessage("could not protect UI cleanup after the parent closes its pipes");
+    return 1;
+  }
+  if (!ReadUIAuthorization(STDIN_FILENO, owner, uiMicLine)) {
+    FailMessage("UI microphone permission mode requires the exact authorization line and EOF from its parent control pipe");
+    return Cancelled(owner) ? 130 : 64;
+  }
+
+  const bool granted = WaitForMicAuthorization(owner);
+  ReportPreflight("mic", MicrophoneStatus());
+  if (Cancelled(owner)) return 130;
+  return granted ? 0 : 1;
 }
 
 bool WaitForDrain(DevicePcm &pcm) {
@@ -606,9 +657,12 @@ bool RunTrial(DevicePcm &pcm, Start start, Score score, Stop stop) {
   pcm.gate.Close();
   if (pcm.uiOwner) std::puts("phase=stopping");
   const bool stopped = stop(started);
-  const bool drained = WaitForDrain(pcm);
-  std::printf("adm_stop_release=%d admitted_probe_callbacks_drained=%d\n", stopped, drained);
-  return accepted && stopped && drained && !pcm.fault && !pcm.Cancelled();
+  pcm.statsDrained = WaitForDrain(pcm);
+  std::printf("adm_stop_release=%d admitted_probe_callbacks_drained=%d\n", stopped, pcm.statsDrained);
+  if (pcm.uiOwner) {
+    std::printf("fact_adm_stop_release=%d\nfact_callbacks_drained=%d\n", stopped, pcm.statsDrained);
+  }
+  return accepted && stopped && pcm.statsDrained && !pcm.fault && !pcm.Cancelled();
 }
 
 void Cue(const DevicePcm &pcm, const char *phase, const char *terminalMessage) {
@@ -657,12 +711,39 @@ bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *
   return false;
 }
 
-bool StopDevice(LKRTCAudioDeviceModule *adm, DeviceObserver *observer, bool started) {
+bool StopDevice(LKRTCAudioDeviceModule *adm, DeviceObserver *observer, bool started, bool reportStatus) {
   [observer beginStop];
   const NSInteger status = [adm stopRecording];
-  if (status) [adm setEngineAvailability:LKRTCAudioEngineAvailability{NO, NO}];
+  if (reportStatus) std::printf("fact_native_stop_status=%ld\n", static_cast<long>(status));
+  if (status) {
+    const NSInteger fallback = [adm setEngineAvailability:LKRTCAudioEngineAvailability{NO, NO}];
+    if (reportStatus) std::printf("fact_native_disable_fallback_status=%ld\n", static_cast<long>(fallback));
+  }
   const bool released = [observer finishStop:started];
   return !status && !adm.isRecording && !adm.isPlaying && released;
+}
+
+void ReportApmWitness(const char *stage, LKRTCDefaultAudioProcessingModule *apm,
+                      LKRTCPeerConnectionFactory *factory, LKRTCAudioDeviceModule *adm) {
+  LKRTCAudioProcessingConfig *config = apm.config;
+  LKRTCAudioProcessingState *apmState = factory.audioProcessingState;
+  if (config) {
+    std::printf("fact_apm_%s_aec3=%d\nfact_apm_%s_ns=%d\nfact_apm_%s_gc1=%d\n"
+                "fact_apm_%s_gc2=%d\nfact_apm_%s_hpf=%d\n",
+                stage, config.isEchoCancellationEnabled, stage, config.isNoiseSuppressionEnabled,
+                stage, config.isAutoGainControl1Enabled, stage, config.isAutoGainControl2Enabled,
+                stage, config.isHighpassFilterEnabled);
+  }
+  if (apmState.hasAudioProcessingModule) {
+    std::printf("fact_apm_%s_factory_aec3=%d\n", stage, apmState.echoCancellation.isSoftwareActive);
+  }
+  LKRTCPlatformAudioProcessingState *vp = adm.platformAudioProcessingState;
+  if (vp) {
+    std::printf("fact_vp_%s_allowed=%d\nfact_vp_%s_requested=%d\nfact_vp_%s_active=%d\n"
+                "fact_vp_%s_scope=%s\n",
+                stage, adm.isPlatformVoiceProcessingAllowed, stage, vp.isVoiceProcessingEnabledRequested,
+                stage, vp.isVoiceProcessingEnabledActive, stage, adm.isEngineRunning ? "running" : "stopped");
+  }
 }
 
 bool RunHardware(const probe_route::Target &target, const std::shared_ptr<DevicePcm> &owner) {
@@ -682,19 +763,27 @@ bool RunHardware(const probe_route::Target &target, const std::shared_ptr<Device
         encoderFactory:nil decoderFactory:nil audioProcessingModule:apm];
     LKRTCAudioDeviceModule *adm = factory.audioDeviceModule;
     probe::ConfigureApm(apm, true);
-    if (!adm || adm.isManualRenderingMode || adm.isRecording || adm.isPlaying ||
-        [adm setPlatformVoiceProcessingAllowed:NO] != 0 || !probe::PlatformPolicyOff(adm) ||
-        !probe::ConfigMatches(apm, factory, true) || apm.renderPreProcessingDelegate != render ||
-        apm.capturePostProcessingDelegate != capture) {
+    const bool configured = adm && !adm.isManualRenderingMode && !adm.isRecording && !adm.isPlaying &&
+        [adm setPlatformVoiceProcessingAllowed:NO] == 0 && probe::PlatformPolicyOff(adm) &&
+        probe::ConfigMatches(apm, factory, true) && apm.renderPreProcessingDelegate == render &&
+        apm.capturePostProcessingDelegate == capture;
+    if (pcm.uiOwner) ReportApmWitness("pre", apm, factory, adm);
+    if (!configured) {
       return FailMessage("device ADM policy or native APM configuration did not qualify before start");
     }
 
     adm.observer = observer;
     const bool passed = RunTrial(pcm, [&] {
-      if ([adm initAndStartRecording] == 0) return true;
-      return FailMessage("native ADM start failed");
+      if (pcm.uiOwner) std::puts("fact_native_start_attempted=1");
+      const NSInteger status = [adm initAndStartRecording];
+      if (pcm.uiOwner) {
+        std::printf("fact_native_start_status=%ld\nfact_native_started=%d\n",
+                    static_cast<long>(status), adm.isRecording && adm.isEngineRunning);
+        if (status == 0) ReportApmWitness("post", apm, factory, adm);
+      }
+      return status == 0 || FailMessage("native ADM start failed");
     }, [&] { return RunScore(pcm, observer, adm, apm, factory); },
-       [&](bool started) { return StopDevice(adm, observer, started); });
+       [&](bool started) { return StopDevice(adm, observer, started, pcm.uiOwner != 0); });
     adm.observer = nil;
     apm.renderPreProcessingDelegate = nil;
     apm.capturePostProcessingDelegate = nil;
@@ -702,14 +791,15 @@ bool RunHardware(const probe_route::Target &target, const std::shared_ptr<Device
   }
 }
 
-bool FinishEvidence(const DevicePcm &pcm) {
+bool EvidenceComplete(const DevicePcm &pcm) {
   const auto rate = std::find(renderRates.begin(), renderRates.end(), pcm.renderRate);
-  if (rate == renderRates.end() || pcm.rendered != pcm.render[rate - renderRates.begin()].size() ||
-      !pcm.captureRate || pcm.captured != scoreSeconds * pcm.captureRate ||
-      pcm.tapNonzeroFrames < pcm.tapRate / 10 || !pcm.firstTapHostTime ||
-      pcm.lastTapHostTime <= pcm.firstTapHostTime) {
-    return FailMessage("missing render-pre, capture-post or time-qualified same-graph playback witness");
-  }
+  return rate != renderRates.end() && pcm.rendered == pcm.render[rate - renderRates.begin()].size() &&
+      pcm.captureRate && pcm.captured == scoreSeconds * pcm.captureRate &&
+      pcm.tapNonzeroFrames >= pcm.tapRate / 10 && pcm.firstTapHostTime &&
+      pcm.lastTapHostTime > pcm.firstTapHostTime;
+}
+
+void ReportPcmWitness(const DevicePcm &pcm) {
   std::printf("render_pre_rate=%zu blocks_during_playback=%zu resident_frames=%zu "
               "capture_post_rate=%zu mono_frames=%zu pcm16_clipped=%zu\n",
               pcm.renderRate, pcm.renderBlocks, pcm.rendered, pcm.captureRate.load(),
@@ -719,7 +809,6 @@ bool FinishEvidence(const DevicePcm &pcm) {
               pcm.tapRate, pcm.tapChannels, pcm.tapFrames, pcm.tapNonzeroFrames,
               static_cast<unsigned long long>(pcm.firstTapHostTime), pcm.firstTapOffset,
               static_cast<unsigned long long>(pcm.lastTapHostTime), pcm.lastTapOffset);
-  return true;
 }
 
 bool TestPcm() {
@@ -788,27 +877,32 @@ bool TestRollback() {
 
 bool TestUIAuthorization() {
   const auto owner = getppid();
-  const auto admits = [&](const char *message, pid_t expectedOwner) {
+  const auto admits = [&](const char *message, pid_t expectedOwner, const auto &token) {
     int pipeEnds[2];
     if (pipe(pipeEnds) != 0) return false;
     const auto length = std::strlen(message);
     const bool wrote = write(pipeEnds[1], message, length) == static_cast<ssize_t>(length);
     close(pipeEnds[1]);
-    const bool accepted = wrote && ReadUIAuthorization(pipeEnds[0], expectedOwner);
+    const bool accepted = wrote && ReadUIAuthorization(pipeEnds[0], expectedOwner, token);
     close(pipeEnds[0]);
     return accepted;
   };
-  return !admits("", owner) && !admits("start-authorized-local-recording", owner) &&
-      !admits("start-authorized-local-recording\nagain\n", owner) &&
-      !admits(uiStartLine, 1) && admits(uiStartLine, owner);
+  return !admits("", owner, uiStartLine) && !admits("start-authorized-local-recording", owner, uiStartLine) &&
+      !admits("start-authorized-local-recording\nagain\n", owner, uiStartLine) &&
+      !admits(uiStartLine, 1, uiStartLine) && admits(uiStartLine, owner, uiStartLine) &&
+      !admits(uiMicLine, owner, uiStartLine) && !admits(uiStartLine, owner, uiMicLine) &&
+      admits(uiMicLine, owner, uiMicLine);
 }
 
 int SelfTest() {
   const char *missing[] = {"--device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
   const char *approved[] = {"--device", "--authorize-device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
-  const char *ui[] = {"--device-ui", "--authorize-device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
+  const char *ui[] = {"--device-ui", "--authorize-device", "--standard-mic-mode", "/tmp/in", "/tmp/out",
+                      "01234567-89AB-CDEF-0123-456789ABCDEF"};
   if (HasDeviceAuthorization(4, missing) || !HasDeviceAuthorization(5, approved) ||
-      !HasDeviceAuthorization(5, ui) || !TestUIAuthorization() ||
+      HasDeviceAuthorization(5, ui) || !HasDeviceAuthorization(6, ui) || !IsCanonicalUuid(ui[5]) ||
+      IsCanonicalUuid("01234567-89AB-CDEF-0123-456789ABCDEG") || IsCanonicalUuid("01234567-89AB") ||
+      !TestUIAuthorization() ||
       !TestRollback() || !TestPcm() || !probe_wave::SelfTest()) {
     FailMessage("device harness self-test");
     return 1;
@@ -828,6 +922,12 @@ int RunDevice(int argc, const char *argv[]) {
     return 64;
   }
 
+  if (std::strcmp(argv[0], "--ui-request-mic") == 0) {
+    if (argc == 1) return RunUIMicRequest();
+    FailMessage("UI microphone permission mode takes no arguments");
+    return 64;
+  }
+
   const bool ui = std::strcmp(argv[0], "--device-ui") == 0;
   if (!HasDeviceAuthorization(argc, argv) || (!ui && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)))) {
     FailMessage("device mode requires both authorization flags and absolute paths; Terminal mode also requires a tty");
@@ -838,7 +938,14 @@ int RunDevice(int argc, const char *argv[]) {
     return 1;
   }
   const pid_t owner = ui ? getppid() : 0;
-  if (ui && !ReadUIAuthorization(STDIN_FILENO, owner)) {
+  if (ui) {
+    if (!IsCanonicalUuid(argv[5])) {
+      FailMessage("UI device mode requires a canonical run UUID");
+      return 64;
+    }
+    std::printf("run_id=%s\n", argv[5]);
+  }
+  if (ui && !ReadUIAuthorization(STDIN_FILENO, owner, uiStartLine)) {
     FailMessage("UI device mode requires the exact authorization line and EOF from its parent control pipe");
     return interrupted || !OwnerPresent(owner) ? 130 : 64;
   }
@@ -868,7 +975,18 @@ int RunDevice(int argc, const char *argv[]) {
   auto pcm = std::make_shared<DevicePcm>(resident, owner);
   if (pcm->Cancelled()) return 130;
   if (!ui) std::puts("15 秒试验即将开始。看到提示再讲话，Ctrl-C 取消。");
-  if (!RunHardware(target, pcm) || !FinishEvidence(*pcm)) {
+  const bool qualified = RunHardware(target, pcm);
+  const bool evidenceComplete = qualified && EvidenceComplete(*pcm);
+  if (ui) {
+    const int inputVp = pcm->observedInputVoiceProcessing;
+    if (inputVp >= 0) std::printf("fact_vp_input_node_active=%d\n", inputVp);
+    if (pcm->statsDrained) ReportPcmWitness(*pcm);
+    std::printf("fact_evidence_complete=%d\n", evidenceComplete);
+  } else if (evidenceComplete) {
+    ReportPcmWitness(*pcm);
+  }
+  if (!evidenceComplete) {
+    if (qualified) FailMessage("missing render-pre, capture-post or time-qualified same-graph playback witness");
     if (const char *fault = pcm->fault) FailMessage(fault);
     return pcm->Cancelled() ? 130 : 1;
   }

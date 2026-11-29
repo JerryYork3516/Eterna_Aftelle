@@ -4,9 +4,6 @@ import SwiftUI
 #if DEBUG && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && APPLE_NATIVE_VOICE_P4_DEVICE_AUTHORIZED && APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED
 @preconcurrency import AVFoundation
 import UniformTypeIdentifiers
-#if NATIVE_VOICE_LIVEKIT_AEC3
-import CryptoKit
-#endif
 #endif
 
 @MainActor
@@ -420,6 +417,14 @@ private struct NativeVoiceSameFrameLabView: View {
     #if NATIVE_VOICE_LIVEKIT_AEC3
     private let liveKit: NativeVoiceLiveKitLab?
     @State private var liveKitPreflight: [String: String] = [:]
+    @State private var liveKitRefresh = 0
+    @State private var liveKitChecking = true
+    @State private var liveKitPermissionTask: Task<Void, Never>?
+
+    private nonisolated struct PreflightTrigger: Equatable {
+        let bookmark: Data?
+        let refresh: Int
+    }
 
     init(liveKit: NativeVoiceLiveKitLab? = nil) {
         self.liveKit = liveKit
@@ -442,6 +447,9 @@ private struct NativeVoiceSameFrameLabView: View {
         let captureWAVSHA256: String?
         var onsetHistory: NativeVoiceOnsetHistory.Evidence?
         var failureDetail: String?
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        var liveKitEvidence: NativeVoiceLiveKitLab.Evidence?
+        #endif
     }
 
     var body: some View {
@@ -487,6 +495,9 @@ private struct NativeVoiceSameFrameLabView: View {
                 Button(String(localized: "nativeVoiceAcousticLab.stop")) { task?.cancel() }
                     .disabled(task == nil)
             }
+            #if NATIVE_VOICE_LIVEKIT_AEC3
+            if let liveKit { liveKitPreflightControls(liveKit) }
+            #endif
             if let report {
                 exportControls(report)
             }
@@ -499,12 +510,14 @@ private struct NativeVoiceSameFrameLabView: View {
             }.value
         }
         #if NATIVE_VOICE_LIVEKIT_AEC3
-        .task(id: resident) {
+        .task(id: PreflightTrigger(bookmark: resident, refresh: liveKitRefresh)) {
             guard let liveKit else { return }
+            liveKitChecking = true
             liveKitPreflight = [:]
             let result = await liveKit.preflight(resident)
             guard !Task.isCancelled else { return }
             liveKitPreflight = result
+            liveKitChecking = false
             liveKitLabLog("livekit_ui_preflight=\(result.isEmpty ? "unavailable" : "complete")")
             for key in result.keys.sorted() {
                 liveKitLabLog("\(key)=\(result[key] ?? "unknown")")
@@ -512,6 +525,9 @@ private struct NativeVoiceSameFrameLabView: View {
         }
         #endif
         .onDisappear {
+            #if NATIVE_VOICE_LIVEKIT_AEC3
+            liveKitPermissionTask?.cancel()
+            #endif
             task?.cancel()
             if savedFolder == nil {
                 report = nil
@@ -550,16 +566,52 @@ private struct NativeVoiceSameFrameLabView: View {
         return isSplitAUHAL ? "AUHAL + AUVoiceProcessingIO" : "AUVoiceProcessingIO"
     }
 
+    #if NATIVE_VOICE_LIVEKIT_AEC3
+    private var liveKitChecksPass: Bool {
+        let checks = [
+            "preflight_route": "ready", "preflight_mic": "authorized", "preflight_mic_mode": "standard",
+            "preflight_resident": "ready", "preflight_storage": "ready", "preflight_apm": "verified_stopped"
+        ]
+        return checks.allSatisfy { liveKitPreflight[$0.key] == $0.value } && localStorageReady == true
+    }
+
+    private func liveKitPreflightControls(_ lab: NativeVoiceLiveKitLab) -> some View {
+        let mic = liveKitPreflight["preflight_mic"] ?? "unknown"
+        let busy = task != nil || liveKitPermissionTask != nil || liveKitChecking || saveStatus == .saving
+        let state = liveKitPermissionTask != nil ? "requesting" : mic
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button(String(localized: "nativeVoiceSameFrame.liveKitMicRequest")) {
+                    guard !busy, mic == "not_determined" else { return }
+                    liveKitPermissionTask = Task {
+                        let observed = await lab.requestMicrophoneAuthorization()
+                        liveKitPermissionTask = nil
+                        guard !Task.isCancelled else { return }
+                        liveKitLabLog("livekit_ui_permission_result=\(observed)")
+                        liveKitRefresh += 1
+                    }
+                }
+                .disabled(busy || mic != "not_determined" || lab.isSimulation)
+                Button(String(localized: "nativeVoiceSameFrame.liveKitRefresh")) {
+                    liveKitRefresh += 1
+                }
+                .disabled(busy)
+            }
+            Text(String(localized: String.LocalizationValue("nativeVoiceSameFrame.liveKitMic." + state)))
+                .foregroundStyle(.secondary)
+            if !liveKitChecking, liveKitChecksPass, !lab.isSimulation {
+                Text(String(localized: "nativeVoiceSameFrame.liveKitPreflightReady"))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+    #endif
+
     private var liveKitStartBlocked: Bool {
         #if NATIVE_VOICE_LIVEKIT_AEC3
         if let liveKit {
-            guard retainWAV, liveKit.canStart else { return true }
-            if liveKit.isSimulation { return false }
-            let checks = [
-                "preflight_route": "ready", "preflight_mic": "authorized", "preflight_mic_mode": "standard",
-                "preflight_resident": "ready", "preflight_storage": "ready", "preflight_apm": "verified_stopped"
-            ]
-            return checks.contains { liveKitPreflight[$0.key] != $0.value }
+            guard retainWAV, liveKit.canStart, liveKitPermissionTask == nil, !liveKitChecking else { return true }
+            return !liveKit.isSimulation && !liveKitChecksPass
         }
         #endif
         return false
@@ -705,22 +757,33 @@ private extension NativeVoiceSameFrameLabView {
                 liveKitLabLog("livekit_ui_cue=\(phase)")
             }
             try Task.checkCancellation()
-            let digest = SHA256.hash(data: result.wav).map { String(format: "%02x", $0) }.joined()
+            let backend = lab.isSimulation ? "livekit_simulation" : "livekit_webrtc_aec3"
+            guard let export = liveKitReport(result.evidence, backend: backend) else {
+                status = "failed"
+                return
+            }
             wav = result.wav
-            report = DiagnosticExport(
-                runID: UUID(), residentWAVSHA256: result.residentSHA256,
-                buildBinarySHA256: AppController.sameFrameBuildSHA256(),
-                backend: lab.isSimulation ? "livekit_simulation" : "livekit_webrtc_aec3",
-                directVPIOCleanup: nil, splitAUHALCleanup: nil, outcome: "finished",
-                transport: nil, captureWAV: nil, captureWAVSHA256: digest
-            )
+            report = export
             status = "finished"
+        } catch let failure as NativeVoiceLiveKitLab.TrialFailure {
+            report = liveKitReport(failure.evidence, backend: "livekit_webrtc_aec3")
+            status = failure.evidence.status == .cancelled ? "historyStopped" : "failed"
         } catch is CancellationError {
             status = "historyStopped"
         } catch {
             status = "failed"
         }
         liveKitLabLog("livekit_ui_outcome=\(status)")
+    }
+    private func liveKitReport(_ evidence: NativeVoiceLiveKitLab.Evidence, backend: String) -> DiagnosticExport? {
+        guard let runID = UUID(uuidString: evidence.runID) else { return nil }
+        return DiagnosticExport(
+            runID: runID, residentWAVSHA256: evidence.residentSHA256,
+            buildBinarySHA256: AppController.sameFrameBuildSHA256(), backend: backend,
+            directVPIOCleanup: nil, splitAUHALCleanup: nil, outcome: evidence.status.rawValue,
+            transport: nil, captureWAV: nil, captureWAVSHA256: evidence.wavSHA256,
+            liveKitEvidence: evidence
+        )
     }
     #endif
 

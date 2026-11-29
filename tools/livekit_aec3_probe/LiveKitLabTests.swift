@@ -12,6 +12,8 @@ struct LiveKitLabTests {
 
         let simulated = NativeVoiceLiveKitLab.parse(arguments + ["--simulate"])!
         precondition(simulated.isSimulation && simulated.canStart)
+        let simulatedPermission = await simulated.requestMicrophoneAuthorization()
+        precondition(simulatedPermission == "simulated" && simulated.canStart)
         do {
             _ = try await simulated.run(Data(), retainWAV: false) { _ in
                 preconditionFailure("an unconfirmed recording emitted a cue")
@@ -24,6 +26,14 @@ struct LiveKitLabTests {
         precondition(cues == ["solo", "overlap", "recovery", "quiet", "stopping"])
         precondition(result.residentSHA256 == "SIMULATED")
         precondition(result.wav.count == 44 + 15 * 24_000 * 2)
+        precondition(result.evidence.status == .simulated)
+        precondition(UUID(uuidString: result.evidence.runID) != nil)
+        precondition(result.evidence.wavSHA256?.count == 64)
+        precondition(result.evidence.helperSHA256 == nil && result.evidence.frameworkSHA256 == nil)
+        let encoded = try JSONEncoder().encode(result.evidence)
+        let record = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        precondition(record?["schemaVersion"] as? Int == 1)
+        precondition(record?["runID"] as? String == result.evidence.runID)
 
         let run = Task {
             try await simulated.run(Data(), retainWAV: true) { _ in }

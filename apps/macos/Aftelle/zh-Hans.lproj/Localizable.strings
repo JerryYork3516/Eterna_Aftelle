@@ -740,3 +740,12 @@
 "nativeVoiceSameFrame.liveKitSimulationConsent" = "用合成事件检查实验提示和停止控制。此次模拟使用合成录音。";
 "nativeVoiceSameFrame.liveKitOverlap" = "居民正在播放。请继续讲话。";
 "nativeVoiceSameFrame.liveKitRecovery" = "居民播放即将结束。请继续讲话，等待停止提示。";
+"nativeVoiceSameFrame.liveKitMicRequest" = "申请麦克风权限";
+"nativeVoiceSameFrame.liveKitRefresh" = "刷新预检";
+"nativeVoiceSameFrame.liveKitMic.authorized" = "麦克风权限已授权";
+"nativeVoiceSameFrame.liveKitMic.not_determined" = "麦克风权限尚未申请";
+"nativeVoiceSameFrame.liveKitMic.requesting" = "等待 macOS 麦克风权限确认";
+"nativeVoiceSameFrame.liveKitMic.denied" = "麦克风权限已拒绝";
+"nativeVoiceSameFrame.liveKitMic.restricted" = "麦克风权限受系统限制";
+"nativeVoiceSameFrame.liveKitMic.unknown" = "麦克风权限待核验";
+"nativeVoiceSameFrame.liveKitPreflightReady" = "只读预检已通过，等待首次试验授权。";

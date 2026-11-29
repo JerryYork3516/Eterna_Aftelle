@@ -740,3 +740,12 @@
 "nativeVoiceSameFrame.liveKitSimulationConsent" = "Exercise the trial prompts and stop control with simulated events and a synthetic recording.";
 "nativeVoiceSameFrame.liveKitOverlap" = "The resident is playing. Keep speaking.";
 "nativeVoiceSameFrame.liveKitRecovery" = "The resident is finishing. Keep speaking until the stop prompt.";
+"nativeVoiceSameFrame.liveKitMicRequest" = "Request Microphone Access";
+"nativeVoiceSameFrame.liveKitRefresh" = "Refresh Preflight";
+"nativeVoiceSameFrame.liveKitMic.authorized" = "Microphone access is authorized";
+"nativeVoiceSameFrame.liveKitMic.not_determined" = "Microphone access has yet to be requested";
+"nativeVoiceSameFrame.liveKitMic.requesting" = "Waiting for macOS microphone permission";
+"nativeVoiceSameFrame.liveKitMic.denied" = "Microphone access was denied";
+"nativeVoiceSameFrame.liveKitMic.restricted" = "Microphone access is restricted";
+"nativeVoiceSameFrame.liveKitMic.unknown" = "Microphone access has yet to be verified";
+"nativeVoiceSameFrame.liveKitPreflightReady" = "Read-only preflight passed. Awaiting authorization for the first trial.";

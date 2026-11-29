@@ -8,6 +8,54 @@ final class NativeVoiceLiveKitLab {
     struct Result {
         let wav: Data
         let residentSHA256: String
+        let evidence: Evidence
+    }
+
+    enum Measurement: Encodable, Sendable {
+        case integer(UInt64)
+        case signed(Int64)
+        case label(String)
+
+        nonisolated func encode(to encoder: any Encoder) throws {
+            var container = encoder.singleValueContainer()
+            switch self {
+            case .integer(let value): try container.encode(value)
+            case .signed(let value): try container.encode(value)
+            case .label(let value): try container.encode(value)
+            }
+        }
+    }
+
+    struct Evidence: Encodable, Sendable {
+        enum Status: String, Encodable, Sendable {
+            case completed, failed, cancelled, simulated
+        }
+
+        let schemaVersion = 1
+        let runID: String
+        var status: Status
+        let residentSHA256: String
+        var wavSHA256: String?
+        let helperSHA256: String?
+        let frameworkSHA256: String?
+        let echoedRunIDVerified: Bool
+        let phaseSequence: [String]
+        let stopVerified: Bool
+        let childExitStatus: Int32?
+        let childSignal: Int32?
+        let facts: [String: Measurement]
+        var failures: [String]
+        let redactedOutputLines: Int
+    }
+
+    struct TrialFailure: LocalizedError {
+        let evidence: Evidence
+
+        nonisolated var errorDescription: String? {
+            evidence.status == .cancelled
+                ? "录音已取消。"
+                : "音频探针未完成录音和停机验证。"
+        }
     }
 
     private enum Mode { case preflight, simulation, oneDeviceRun }
@@ -30,11 +78,46 @@ final class NativeVoiceLiveKitLab {
         var stopped = false
         var recorded = false
         var complete = true
+        var runID: String?
+        var measurements: [String: Measurement] = [:]
+        var failures: [String] = []
+        var redactedLines = 0
+    }
+
+    private struct ChildExit: Sendable {
+        let status: Int32
+        let signalled: Bool
+        var normal: Bool { !signalled && status == 0 }
     }
 
     private struct ChildResult: Sendable {
-        let cleanExit: Bool
+        let exit: ChildExit?
         let output: ChildOutput
+        let errors: ChildOutput
+        let sentControl: Bool
+
+        var cleanExit: Bool { exit?.normal == true && sentControl }
+    }
+
+    private struct PreparedChild: Sendable {
+        let helper: URL
+        let library: URL
+    }
+
+    private struct BinaryIdentity: Sendable, Equatable {
+        let helper: String
+        let framework: String
+    }
+
+    private enum ChildControl {
+        case device, microphone
+
+        var token: String {
+            switch self {
+            case .device: "start-authorized-local-recording\n"
+            case .microphone: "request-microphone-permission-only\n"
+            }
+        }
     }
 
     private static let residentDigest = "774e450ce1ff92402051f89ae4fcd537d74367deff9c2f92670ba0f6637d47ea"
@@ -47,6 +130,73 @@ final class NativeVoiceLiveKitLab {
         "preflight_storage": ["ready", "blocked"],
         "preflight_apm": ["verified_stopped", "failed"],
         "preflight_apm_scope": ["standalone_factory_rechecked_at_device_start"]
+    ]
+
+    private nonisolated static let labelMeasurements: [String: Set<String>] = [
+        "fact_route_input": ["TinyUSB"],
+        "fact_route_output": ["Mac_mini_speaker"],
+        "fact_vp_pre_scope": ["running", "stopped"],
+        "fact_vp_post_scope": ["running", "stopped"]
+    ]
+    private nonisolated static let booleanMeasurements = Set([
+        "fact_vp_input_node_active", "fact_route_input_default_match",
+        "fact_route_output_default_match", "fact_standard_mic_mode",
+        "fact_native_start_attempted", "fact_native_started", "fact_adm_stop_release",
+        "fact_callbacks_drained", "fact_evidence_complete"
+    ] + ["pre", "post"].flatMap { phase in
+        ["aec3", "ns", "gc1", "gc2", "hpf", "factory_aec3"].map { "fact_apm_\(phase)_\($0)" } +
+        ["allowed", "requested", "active"].map { "fact_vp_\(phase)_\($0)" }
+    })
+    private nonisolated static let integerMeasurements: Set<String> = [
+        "fact_hw_input_rate_hz", "fact_hw_input_channels",
+        "fact_hw_output_rate_hz", "fact_hw_output_channels"
+    ]
+    private nonisolated static let signedMeasurements: Set<String> = [
+        "fact_native_start_status", "fact_native_stop_status", "fact_native_disable_fallback_status"
+    ]
+    private nonisolated static let groupedMeasurements = [
+        "adm_stop_release": ["adm_stop_release", "admitted_probe_callbacks_drained"],
+        "render_pre_rate": [
+            "render_pre_rate", "blocks_during_playback", "resident_frames",
+            "capture_post_rate", "mono_frames", "pcm16_clipped"
+        ],
+        "mixer_tap_rate": [
+            "mixer_tap_rate", "channels", "frames", "nonzero_frames",
+            "first_host_ticks", "first_frame_offset", "last_host_ticks", "last_frame_offset"
+        ]
+    ]
+    private nonisolated static let nativeFailures = [
+        "UI microphone permission mode takes no arguments": "mic_request_arguments",
+        "UI microphone permission mode requires the exact authorization line and EOF from its parent control pipe":
+            "mic_request_control",
+        "UI device mode requires a canonical run UUID": "run_id_invalid",
+        "could not protect UI cleanup after the parent closes its pipes": "child_cleanup_protection_failed",
+        "UI device mode requires the exact authorization line and EOF from its parent control pipe":
+            "device_control_rejected",
+        "UI device mode requires existing microphone authorization; no permission was requested":
+            "mic_authorization_missing",
+        "confirm Standard Mic Mode in Control Center": "mic_mode_nonstandard",
+        "default input is not a live TinyUSB device": "default_input_mismatch",
+        "default output is not the Mac mini internal speaker": "default_output_mismatch",
+        "TinyUSB input level is unreadable or differs from 60.49%": "input_level_mismatch",
+        "Mac mini speaker level is unreadable or differs from 59.86%": "output_level_mismatch",
+        "device is muted or has an unreadable mute control": "mute_unverified",
+        "actual audio unit input does not match TinyUSB": "active_input_mismatch",
+        "actual audio unit output does not match the Mac mini speaker": "active_output_mismatch",
+        "Apple voice processing is enabled in the device audio graph": "platform_voice_processing_enabled",
+        "actual hardware format is unavailable": "hardware_format_unavailable",
+        "system default audio route notification": "route_change_detected",
+        "system default audio routes changed": "route_change_detected",
+        "active device route, mode or native APM configuration did not qualify": "active_route_or_apm_unqualified",
+        "device ADM policy or native APM configuration did not qualify before start": "idle_apm_unqualified",
+        "native ADM start failed": "native_start_failed",
+        "resident render-pre did not finish before quiet phase": "render_pre_incomplete",
+        "did not collect a full 15 seconds of capture-post": "capture_post_incomplete",
+        "missing render-pre, capture-post or time-qualified same-graph playback witness":
+            "digital_path_witness_missing",
+        "resident asset SHA-256 mismatch": "resident_digest_mismatch",
+        "capture path is unavailable for exclusive creation": "capture_output_unavailable",
+        "capture write failed": "capture_write_failed"
     ]
 
     private let probeDir: URL
@@ -116,6 +266,19 @@ final class NativeVoiceLiveKitLab {
         return facts
     }
 
+    func requestMicrophoneAuthorization() async -> String {
+        guard !terminating, !operationInProgress, !Task.isCancelled else { return "unknown" }
+        if isSimulation { return "simulated" }
+        operationInProgress = true
+        defer { finishOperation() }
+        guard let result = try? await execute(["--ui-request-mic"], control: .microphone),
+              !terminating, !Task.isCancelled, result.sentControl, result.output.complete,
+              let exit = result.exit, !exit.signalled, (0...1).contains(exit.status) else {
+            return "unknown"
+        }
+        return result.output.facts["preflight_mic"] ?? "unknown"
+    }
+
     func run(
         _ bookmark: Data, retainWAV: Bool, onCue: @escaping @MainActor (String) -> Void
     ) async throws -> Result {
@@ -123,6 +286,7 @@ final class NativeVoiceLiveKitLab {
         try Task.checkCancellation()
         operationInProgress = true
         defer { finishOperation() }
+        let runID = UUID().uuidString
 
         if isSimulation {
             for phase in Self.phases {
@@ -131,7 +295,14 @@ final class NativeVoiceLiveKitLab {
                 onCue(phase)
             }
             let signal = makeSyntheticWAV()
-            return Result(wav: signal, residentSHA256: "SIMULATED")
+            let evidence = Evidence(
+                runID: runID, status: .simulated, residentSHA256: "SIMULATED",
+                wavSHA256: Self.sha256(signal), helperSHA256: nil, frameworkSHA256: nil,
+                echoedRunIDVerified: false, phaseSequence: Self.phases, stopVerified: false,
+                childExitStatus: nil, childSignal: nil, facts: [:], failures: [],
+                redactedOutputLines: 0
+            )
+            return Result(wav: signal, residentSHA256: "SIMULATED", evidence: evidence)
         }
 
         let folder = try makePrivateFolder()
@@ -140,24 +311,75 @@ final class NativeVoiceLiveKitLab {
         let digest = try stage(bookmark, to: staged)
         guard digest == Self.residentDigest else { throw LabError.resident }
 
+        let prepared = try prepareChild()
+        let identity = try await identity(of: prepared)
         let capture = folder.appendingPathComponent("capture.wav")
         try Task.checkCancellation()
+        guard !terminating else { throw CancellationError() }
         consumedAuthorization = true
         let result = try await execute([
-            "--device-ui", "--authorize-device", "--standard-mic-mode", staged.path, capture.path
-        ], onCue: onCue)
+            "--device-ui", "--authorize-device", "--standard-mic-mode", staged.path, capture.path, runID
+        ], control: .device, prepared: prepared, onCue: onCue)
+        var evidence = summarize(runID: runID, residentSHA256: digest, identity: identity, result: result)
+        return try await finishTrial(&evidence, result: result, prepared: prepared, identity: identity, capture: capture)
+    }
 
-        try Task.checkCancellation()
-        guard !terminating, result.cleanExit, result.output.complete, result.output.stopped,
-              result.output.recorded, result.output.phases == Self.phases else { throw LabError.child }
-        let wav: Data
-        do {
-            wav = try Self.readRegularFile(capture, limit: 15 * 48_000 * 2 + 44)
-            guard Self.isCompleteWAV(wav) else { throw LabError.storage }
-        } catch {
-            throw LabError.storage
+    private func summarize(
+        runID: String, residentSHA256: String, identity: BinaryIdentity, result: ChildResult
+    ) -> Evidence {
+        let exit = result.exit
+        var failures = result.errors.failures
+        if !result.sentControl { failures.append("control_not_delivered") }
+        if exit?.normal != true { failures.append("child_not_successful") }
+        if result.output.runID != runID { failures.append("run_id_unverified") }
+        if !result.output.stopped { failures.append("stop_unverified") }
+        if !result.output.complete || !result.errors.complete { failures.append("transcript_incomplete") }
+        if !result.output.recorded { failures.append("child_completion_missing") }
+        let nativeEvidenceComplete: Bool
+        if case .integer(1) = result.output.measurements["fact_evidence_complete"] {
+            nativeEvidenceComplete = true
+        } else {
+            nativeEvidenceComplete = false
         }
-        return Result(wav: wav, residentSHA256: digest)
+        if !nativeEvidenceComplete { failures.append("device_evidence_incomplete") }
+        if result.output.phases != Self.phases { failures.append("phase_sequence_incomplete") }
+        return Evidence(
+            runID: runID, status: .failed, residentSHA256: residentSHA256, wavSHA256: nil,
+            helperSHA256: identity.helper, frameworkSHA256: identity.framework,
+            echoedRunIDVerified: result.output.runID == runID, phaseSequence: result.output.phases,
+            stopVerified: result.output.stopped, childExitStatus: exit?.signalled == false ? exit?.status : nil,
+            childSignal: exit?.signalled == true ? exit?.status : nil, facts: result.output.measurements,
+            failures: failures, redactedOutputLines: result.output.redactedLines + result.errors.redactedLines
+        )
+    }
+
+    private func finishTrial(
+        _ evidence: inout Evidence, result: ChildResult, prepared: PreparedChild,
+        identity: BinaryIdentity, capture: URL
+    ) async throws -> Result {
+        if terminating || Task.isCancelled || result.exit?.status == 130 {
+            evidence.status = .cancelled
+            throw TrialFailure(evidence: evidence)
+        }
+        guard evidence.failures.isEmpty else { throw TrialFailure(evidence: evidence) }
+        let finalIdentity = try? await self.identity(of: prepared)
+        if terminating || Task.isCancelled {
+            evidence.status = .cancelled
+            throw TrialFailure(evidence: evidence)
+        }
+        guard finalIdentity == identity else {
+            evidence.failures.append("binary_identity_changed")
+            throw TrialFailure(evidence: evidence)
+        }
+
+        guard let wav = try? Self.readRegularFile(capture, limit: 15 * 48_000 * 2 + 44),
+              Self.isCompleteWAV(wav) else {
+            evidence.failures.append("capture_wav_invalid")
+            throw TrialFailure(evidence: evidence)
+        }
+        evidence.status = .completed
+        evidence.wavSHA256 = Self.sha256(wav)
+        return Result(wav: wav, residentSHA256: evidence.residentSHA256, evidence: evidence)
     }
 
     func stopForTermination() async {
@@ -178,73 +400,80 @@ final class NativeVoiceLiveKitLab {
     }
 
     private func execute(
-        _ arguments: [String], onCue: (@MainActor (String) -> Void)? = nil
+        _ arguments: [String], control: ChildControl? = nil,
+        prepared: PreparedChild? = nil, onCue: (@MainActor (String) -> Void)? = nil
     ) async throws -> ChildResult {
-        let helper = probeDir.appendingPathComponent("probe")
-        let library = probeDir.appendingPathComponent("LiveKitWebRTC.framework/LiveKitWebRTC")
-        try validatePreparedChild(helper: helper, library: library)
+        let prepared = try prepared ?? prepareChild()
         guard !terminating else { throw CancellationError() }
         try Task.checkCancellation()
 
-        let live = arguments.first == "--device-ui"
-        let output = Pipe()
-        let input = live ? Pipe() : nil
+        let stdout = Pipe()
+        let stderr = Pipe()
+        let input = control != nil ? Pipe() : nil
         if let writer = input?.fileHandleForWriting,
            fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) < 0 {
             throw LabError.child
         }
         let process = Process()
-        process.executableURL = helper
+        process.executableURL = prepared.helper
         process.currentDirectoryURL = probeDir
-        process.arguments = [library.path] + arguments
+        process.arguments = [prepared.library.path] + arguments
         process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
-        process.standardOutput = output
+        process.standardOutput = stdout
         process.standardInput = input.map { $0 as Any } ?? FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = stderr
 
-        let exit = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let exit = AsyncStream<ChildExit>.makeStream(bufferingPolicy: .bufferingNewest(1))
         process.terminationHandler = { process in
-            exit.continuation.yield(process.terminationReason == .exit && process.terminationStatus == 0)
+            exit.continuation.yield(ChildExit(
+                status: process.terminationStatus, signalled: process.terminationReason == .uncaughtSignal
+            ))
             exit.continuation.finish()
         }
         do { try process.run() } catch { throw LabError.child }
         child = process
         defer { child = nil }
-        try? output.fileHandleForWriting.close()
+        try? stdout.fileHandleForWriting.close()
+        try? stderr.fileHandleForWriting.close()
         try? input?.fileHandleForReading.close()
 
-        let readHandle = output.fileHandleForReading
-        let reader = Task.detached {
-            await Self.readChildOutput(readHandle, onCue: onCue)
-        }
-        let completion = Task.detached {
-            var events = exit.stream.makeAsyncIterator()
-            let cleanExit = await events.next() ?? false
-            let output = await reader.value
-            return ChildResult(cleanExit: cleanExit, output: output)
-        }
+        let outReader = stdout.fileHandleForReading
+        let errReader = stderr.fileHandleForReading
+        let outputCollector = Task.detached { await Self.readChildOutput(outReader, onCue: onCue) }
+        let errorCollector = Task.detached { await Self.readChildOutput(errReader, isError: true) }
 
         return await withTaskCancellationHandler {
-            var sentHandshake = !live
-            if let writer = input?.fileHandleForWriting {
-                if !Task.isCancelled {
-                    do {
-                        try writer.write(contentsOf: Data("start-authorized-local-recording\n".utf8))
-                        sentHandshake = true
-                    } catch {
-                        if process.isRunning { process.interrupt() }
-                    }
-                }
-                try? writer.close()
+            let sent = Self.sendControl(control, input: input, process: process)
+            // A cancelled caller still needs the native termination witness and EOF from both pipes.
+            let termination = Task.detached {
+                var iterator = exit.stream.makeAsyncIterator()
+                return await iterator.next()
             }
-            let result = await completion.value
-            return ChildResult(cleanExit: result.cleanExit && sentHandshake, output: result.output)
+            return await ChildResult(
+                exit: termination.value, output: outputCollector.value, errors: errorCollector.value,
+                sentControl: sent
+            )
         } onCancel: {
             if process.isRunning { process.interrupt() }
         }
     }
 
-    private func validatePreparedChild(helper: URL, library: URL) throws {
+    private static func sendControl(_ control: ChildControl?, input: Pipe?, process: Process) -> Bool {
+        guard let control, let writer = input?.fileHandleForWriting else { return true }
+        defer { try? writer.close() }
+        guard !Task.isCancelled else { return false }
+        do {
+            try writer.write(contentsOf: Data(control.token.utf8))
+            return true
+        } catch {
+            if process.isRunning { process.interrupt() }
+            return false
+        }
+    }
+
+    private func prepareChild() throws -> PreparedChild {
+        let helper = probeDir.appendingPathComponent("probe")
+        let library = probeDir.appendingPathComponent("LiveKitWebRTC.framework/LiveKitWebRTC")
         let directory = probeDir.path == "/" ? "/" : probeDir.path + "/"
         let helperResolved = helper.resolvingSymlinksInPath()
         let libraryResolved = library.resolvingSymlinksInPath()
@@ -255,63 +484,162 @@ final class NativeVoiceLiveKitLab {
               (try? libraryResolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw LabError.child
         }
+        return PreparedChild(helper: helper, library: library)
+    }
+
+    private func identity(of prepared: PreparedChild) async throws -> BinaryIdentity {
+        do {
+            return try await Task.detached {
+                try BinaryIdentity(
+                    helper: Self.hashBinary(prepared.helper),
+                    framework: Self.hashBinary(prepared.library.resolvingSymlinksInPath())
+                )
+            }.value
+        } catch {
+            throw LabError.child
+        }
+    }
+
+    private nonisolated static func hashBinary(_ url: URL) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw LabError.child }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= 128 * 1_024 * 1_024 else { throw LabError.child }
+        var hash = SHA256()
+        var total = 0
+        while let block = try file.read(upToCount: min(1_024 * 1_024, Int(info.st_size) + 1 - total)),
+              !block.isEmpty {
+            total += block.count
+            guard total <= info.st_size else { throw LabError.child }
+            hash.update(data: block)
+        }
+        guard total == info.st_size else { throw LabError.child }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private nonisolated static func readChildOutput(
-        _ handle: FileHandle, onCue: (@MainActor (String) -> Void)?
+        _ handle: FileHandle, isError: Bool = false, onCue: (@MainActor (String) -> Void)? = nil
     ) async -> ChildOutput {
         defer { try? handle.close() }
         var result = ChildOutput()
         var line = [UInt8]()
-        var bytesSeen = 0
+        var budget = 128 * 1_024
+        var truncated = false
         do {
             while let bytes = try handle.read(upToCount: 4_096), !bytes.isEmpty {
-                if bytesSeen + bytes.count > 128 * 1_024 {
-                    result.complete = false
-                    continue
-                }
-                bytesSeen += bytes.count
                 for byte in bytes {
+                    if budget == 0 { truncated = true }
+                    if budget > 0 { budget -= 1 }
                     if byte != 10 {
-                        if line.count < 2_048 { line.append(byte) } else { result.complete = false }
+                        if truncated || line.count == 2_048 { truncated = true } else { line.append(byte) }
                         continue
                     }
-                    if result.complete, let text = String(bytes: line, encoding: .utf8),
-                       let phase = recordLine(text, in: &result), let onCue {
-                        await onCue(phase)
+                    if truncated {
+                        result.complete = false
+                        result.redactedLines += 1
+                    } else if let text = String(bytes: line, encoding: .utf8) {
+                        if isError {
+                            if !recordFailure(text, in: &result) { result.redactedLines += 1 }
+                        } else {
+                            let parsed = recordLine(text, in: &result)
+                            if !parsed.accepted { result.redactedLines += 1 }
+                            if let phase = parsed.phase, let onCue { await onCue(phase) }
+                        }
+                    } else {
+                        result.redactedLines += 1
                     }
                     line.removeAll(keepingCapacity: true)
+                    truncated = false
                 }
             }
         } catch {
             result.complete = false
         }
-        if !line.isEmpty { result.complete = false }
+        if !line.isEmpty || truncated {
+            result.complete = false
+            result.redactedLines += 1
+        }
         return result
     }
 
-    private nonisolated static func recordLine(_ line: String, in output: inout ChildOutput) -> String? {
-        if line == "adm_stop_release=1 admitted_probe_callbacks_drained=1" {
-            output.stopped = true
-        } else if line == "device_result=completed" {
+    private nonisolated static func recordLine(
+        _ line: String, in output: inout ChildOutput
+    ) -> (accepted: Bool, phase: String?) {
+        if line == "device_result=completed" {
             output.recorded = true
-        } else if let equals = line.firstIndex(of: "=") {
-            let key = String(line[..<equals])
-            let value = String(line[line.index(after: equals)...])
-            if key == "phase" {
-                guard output.phases.count < phases.count, phases[output.phases.count] == value else {
-                    output.complete = false
-                    return nil
-                }
-                output.phases.append(value)
-                return value
+            return (true, nil)
+        }
+        guard let equals = line.firstIndex(of: "=") else { return (false, nil) }
+        let key = String(line[..<equals])
+        let value = String(line[line.index(after: equals)...])
+        switch key {
+        case "phase":
+            guard phases.contains(value), output.phases.count < phases.count else {
+                output.complete = false
+                return (false, nil)
             }
+            output.phases.append(value)
+            return (true, value)
+        case "run_id":
+            guard UUID(uuidString: value) != nil, output.runID == nil else {
+                output.complete = false
+                return (false, nil)
+            }
+            output.runID = value
+            return (true, nil)
+        default:
             if preflightValues[key]?.contains(value) == true {
                 if let previous = output.facts[key], previous != value { output.complete = false }
                 output.facts[key] = value
+                return (true, nil)
             }
+            return (recordMeasurements(line, key: key, value: value, in: &output), nil)
         }
-        return nil
+    }
+
+    private nonisolated static func recordMeasurements(
+        _ line: String, key: String, value: String, in output: inout ChildOutput
+    ) -> Bool {
+        if labelMeasurements[key]?.contains(value) == true {
+            output.measurements[key] = .label(value)
+            return true
+        }
+        if booleanMeasurements.contains(key), value == "0" || value == "1" {
+            output.measurements[key] = .integer(value == "0" ? 0 : 1)
+            return true
+        }
+        if integerMeasurements.contains(key), let value = UInt64(value) {
+            output.measurements[key] = .integer(value)
+            return true
+        }
+        if signedMeasurements.contains(key), let value = Int64(value) {
+            output.measurements[key] = .signed(value)
+            return true
+        }
+        guard let keys = groupedMeasurements[key] else { return false }
+        let tokens = line.split(separator: " ")
+        guard tokens.count == keys.count else { return false }
+        var values: [String: UInt64] = [:]
+        for (token, expected) in zip(tokens, keys) {
+            let fields = token.split(separator: "=", maxSplits: 1)
+            guard fields.count == 2, fields[0] == expected,
+                  let amount = UInt64(fields[1]) else { return false }
+            values[expected] = amount
+        }
+        for (key, amount) in values { output.measurements[key] = .integer(amount) }
+        if key == "adm_stop_release" {
+            output.stopped = values["adm_stop_release"] == 1 && values["admitted_probe_callbacks_drained"] == 1
+        }
+        return true
+    }
+
+    private nonisolated static func recordFailure(_ line: String, in output: inout ChildOutput) -> Bool {
+        guard line.hasPrefix("FAIL "), let code = nativeFailures[String(line.dropFirst(5))] else { return false }
+        if !output.failures.contains(code) { output.failures.append(code) }
+        return true
     }
 
     private func makePrivateFolder() throws -> URL {
