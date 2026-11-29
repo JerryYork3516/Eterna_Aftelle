@@ -6,7 +6,7 @@
 
 同一签名 DEBUG App 的两个按钮分别申请麦克风权限及刷新预检。申请入口仅在用户点击后派生已打包的同一个签名 probe，通过 stdin 管道提交权限专用确认行及 EOF。这个命令只在系统状态为未决定时调用 AVFoundation 的麦克风权限申请 API，完成后重新读取权限。窗口随后再派生同一助手执行只读预检。真实设备入口使用同一父 App 和助手映像，重查自身有效 TCC 状态，且要求独立的录音确认行、运行 UUID、现场预检及单次设备授权启动参数。两种确认行互不认可。授权入口不创建 Factory、ADM 或音频图。
 
-最终签名待机窗已打开，当前助手回读 `preflight_mic=not_determined`，尚未观察到操作者完成授权。该窗的当前素材选择为空。最终源码另行构建的禁网探针对固定原幅 WAV、路由、音量、模式、独立 APM 和本机存储完成完整只读检查。本次终端启动的权限读数为 `authorized`，仅属于该上下文，不能转为待机窗的授权。
+最终签名待机窗首次回读为 `preflight_mic=not_determined`、`preflight_resident=missing`。用户在该窗主动完成 macOS 麦克风授权并选择固定原幅居民 WAV。窗口先记录 `livekit_ui_permission_result=authorized`，随后由同一包内签名助手重新读回 `preflight_mic=authorized`。选中素材后的完整只读刷新同时记录 `preflight_resident=ready`、`preflight_route=ready`、`preflight_mic_mode=standard`、`preflight_storage=ready` 和 `preflight_apm=verified_stopped`。该读回确认同一 DEBUG 窗口的有效授权，用于首次 15 秒试验准入。窗口仍以无设备运行授权的待机参数启动，尚未观察到试验阶段事件。真实设备试验须另行授权。
 
 ## 现场冻结条件
 
@@ -33,7 +33,7 @@ Swift 子进程适配器在同一运行中有界并发读取 stdout、stderr，�
 
 ```ini
 LIVEKIT_AEC3_EXPERIMENT_UI = STANDBY_OPEN_SIMULATION_PASS
-LIVEKIT_AEC3_PREFLIGHT = BLOCKED_PENDING_WINDOW_MIC_AUTHORIZATION
+LIVEKIT_AEC3_PREFLIGHT = PASS_READY_FOR_TRIAL_AUTHORIZATION
 LIVEKIT_AEC3_HARDWARE = NOT_RUN
 LIVEKIT_AEC3_ACOUSTIC = NOT_RUN
 LIVEKIT_AFTELLE_ADOPTION = BLOCKED
