@@ -1,0 +1,142 @@
+diff --git a/audio/audio_transport_impl.cc b/audio/audio_transport_impl.cc
+--- a/audio/audio_transport_impl.cc
++++ b/audio/audio_transport_impl.cc
+@@ -26,10 +26,39 @@
+ #include "call/audio_sender.h"
+ #include "common_audio/resampler/include/push_resampler.h"
+ #include "modules/async_audio_processing/async_audio_processing.h"
++#include "modules/audio_processing/aec3/aftelle_playout_trace_internal.h"
+ #include "modules/audio_processing/include/audio_frame_proxies.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/synchronization/mutex.h"
+ #include "rtc_base/trace_event.h"
++
++extern "C" __attribute__((visibility("default"))) int
++AftellePlayoutObservationStart(AftellePlayoutObservation* observation) {
++  return webrtc::aftelle_playout::Start(observation);
++}
++
++extern "C" __attribute__((visibility("default"))) int
++AftellePlayoutObservationStop(AftellePlayoutObservation* observation) {
++  return webrtc::aftelle_playout::Stop(observation);
++}
++
++extern "C" __attribute__((visibility("default"))) void
++AftellePlayoutObservationMixer(AftellePlayoutFormat format,
++                              AftellePlayoutTime time,
++                              size_t frames,
++                              const AftellePlayoutPlane* planes,
++                              size_t plane_count) {
++#if defined(__clang__)
++#pragma clang unsafe_buffer_usage begin
++#endif
++  const auto input = planes && plane_count <= 8
++                         ? std::span(planes, plane_count)
++                         : std::span<const AftellePlayoutPlane>();
++#if defined(__clang__)
++#pragma clang unsafe_buffer_usage end
++#endif
++  webrtc::aftelle_playout::Mixer(format, time, frames, input);
++}
+
+ namespace webrtc {
+
+@@ -224,6 +253,7 @@
+                                              int64_t* elapsed_time_ms,
+                                              int64_t* ntp_time_ms) {
+   TRACE_EVENT0("webrtc", "AudioTransportImpl::NeedMorePlayData");
++  aftelle_playout::TransportScope playout_trace;
+   RTC_DCHECK_EQ(sizeof(int16_t) * nChannels, nBytesPerSample);
+   RTC_DCHECK_GE(nChannels, 1);
+   RTC_DCHECK_LE(nChannels, 2);
+@@ -250,6 +280,7 @@
+                                      nSamples, nChannels);
+   Resample(mixed_frame_, samplesPerSec, &render_resampler_, resampled);
+   nSamplesOut = resampled.size();
++  playout_trace.Save(resampled.data(), samplesPerSec, nChannels, nSamples);
+   return 0;
+ }
+
+diff --git a/modules/audio_processing/audio_processing_impl.cc b/modules/audio_processing/audio_processing_impl.cc
+--- a/modules/audio_processing/audio_processing_impl.cc
++++ b/modules/audio_processing/audio_processing_impl.cc
+@@ -39,6 +39,7 @@
+ #include "common_audio/include/audio_util.h"
+ #include "modules/audio_processing/aec3/echo_canceller3.h"
+
++#include "modules/audio_processing/aec3/aftelle_playout_trace_internal.h"
+ #include "modules/audio_processing/aec3/aftelle_trace_internal.h"
+ #include "modules/audio_processing/aec_dump/aec_dump_factory.h"
+ #include "modules/audio_processing/agc/agc_manager_direct.h"
+@@ -1685,6 +1686,9 @@
+   if (submodules_.echo_controller) {
+     aftelle_trace::Scope trace(this, aftelle_trace::Lane::kRender,
+                                aftelle_trace::IsOwner(this) ? TimeNanos() : 0);
++    if (trace) {
++      aftelle_playout::LinkReference(aftelle_trace::epoch, trace.frame_begin);
++    }
+     submodules_.echo_controller->AnalyzeRender(render_buffer);
+   }
+
+diff --git a/modules/audio_device/audio_engine_device.mm b/modules/audio_device/audio_engine_device.mm
+--- a/modules/audio_device/audio_engine_device.mm
++++ b/modules/audio_device/audio_engine_device.mm
+@@ -30,6 +30,7 @@
+ #include "api/task_queue/default_task_queue_factory.h"
+ #include "api/task_queue/pending_task_safety_flag.h"
+ #include "modules/audio_device/fine_audio_buffer.h"
++#include "modules/audio_processing/aec3/aftelle_playout_trace_internal.h"
+ #include "rtc_base/checks.h"
+ #include "rtc_base/logging.h"
+ #include "rtc_base/thread.h"
+@@ -48,6 +49,29 @@
+ #endif
+
+ namespace webrtc {
++
++namespace aftelle_playout {
++void FillSource(FineAudioBuffer& buffer,
++                std::span<int16_t> output,
++                uint32_t rate,
++                const AudioTimeStamp* timestamp,
++                int delay_ms) {
++  SourceScope trace(&buffer);
++  buffer.GetPlayoutData(output, delay_ms);
++  if (trace) {
++    AftellePlayoutTime time{};
++    if (timestamp && (timestamp->mFlags & kAudioTimeStampHostTimeValid)) {
++      time.graph_host_ticks = timestamp->mHostTime;
++      time.flags |= AFTELLE_PLAYOUT_HOST_VALID;
++    }
++    if (timestamp && (timestamp->mFlags & kAudioTimeStampSampleTimeValid)) {
++      time.graph_sample_time = timestamp->mSampleTime;
++      time.flags |= AFTELLE_PLAYOUT_SAMPLE_VALID;
++    }
++    trace.Save(output, rate, time);
++  }
++}
++}  // namespace aftelle_playout
+
+ NSString* const kAudioEngineInputMixerNodeKey = @"_audio_engine_input_mixer_node_key";
+
+@@ -2553,6 +2577,7 @@
+                                            channels:1
+                                         interleaved:YES];
+
++    const auto playout_rate = static_cast<uint32_t>(rtc_output_format.sampleRate);
+     AVAudioSourceNodeRenderBlock source_block =
+         ^OSStatus(BOOL* isSilence, const AudioTimeStamp* timestamp, AVAudioFrameCount frameCount,
+                   AudioBufferList* outputData) {
+@@ -2560,9 +2585,9 @@
+
+           int16_t* dest_buffer = (int16_t*)outputData->mBuffers[0].mData;
+
+-          fine_audio_buffer_->GetPlayoutData(
+-              webrtc::ArrayView<int16_t>(static_cast<int16_t*>(dest_buffer), frameCount),
+-              kFixedPlayoutDelayEstimate);
++          aftelle_playout::FillSource(
++              *fine_audio_buffer_, webrtc::ArrayView<int16_t>(dest_buffer, frameCount),
++              playout_rate, timestamp, kFixedPlayoutDelayEstimate);
+
+           return noErr;
+         };

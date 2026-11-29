@@ -69,6 +69,12 @@ if [[ -n "${AFTELLE_OBSERVED_SDK:-}" ]]; then
     grep -Eq " _$symbol$" "$scratch/symbols.txt"
   done
   flags+=(-DAFTELLE_AEC3_LAB_OBSERVATION)
+  if grep -Fxq 'playout_observation_abi=1' "$manifest"; then
+    for symbol in AftellePlayoutObservationStart AftellePlayoutObservationStop AftellePlayoutObservationMixer; do
+      grep -Eq " _$symbol$" "$scratch/symbols.txt"
+    done
+    flags+=(-DAFTELLE_AEC3_LAB_PLAYOUT)
+  fi
   printf 'package=%s variant=observed framework_sha256=%s\n' "$version" "$source_digest"
 else
   archive="${LIVEKIT_WEBRTC_ARCHIVE:-$scratch/LiveKitWebRTC.xcframework.zip}"
@@ -114,6 +120,9 @@ if [[ "$mode" == --prepare-ui ]]; then
   fi
   if [[ -n "${AFTELLE_OBSERVED_SDK:-}" ]]; then
     cp "$manifest" "$ui_dir/observation-build.txt"
+    if grep -Fxq 'playout_observation_abi=1' "$manifest"; then
+      touch "$ui_dir/playout-observation-build.txt"
+    fi
   fi
   printf 'ui_helper=%s\nui_framework_image=%s\n' \
     "$ui_dir/probe" "$ui_dir/LiveKitWebRTC.framework/LiveKitWebRTC"

@@ -80,6 +80,7 @@ nonisolated enum NativeVoiceSameFrameFiles {
     static let wavName = "capture.wav"
     static let beforeWAVName = "capture-before.wav"
     static let observationName = "aec3-observation.bin"
+    static let playoutObservationName = "playout-observation.bin"
     static let jsonName = "diagnostics.json"
 
     static func trialName(_ runID: UUID) -> String {
@@ -107,7 +108,8 @@ nonisolated enum NativeVoiceSameFrameFiles {
     }
 
     static func publish(
-        json: Data, wav: Data?, beforeWAV: Data? = nil, observation: Data? = nil, runID: UUID, in folder: Int32
+        json: Data, wav: Data?, beforeWAV: Data? = nil, observation: Data? = nil,
+        playoutObservation: Data? = nil, runID: UUID, in folder: Int32
     ) throws {
         let staging = ".saving-" + UUID().uuidString
         let directory = try createStaging(staging, in: folder)
@@ -124,6 +126,9 @@ nonisolated enum NativeVoiceSameFrameFiles {
             }
             if let observation {
                 try write(observation, as: observationName, in: directory)
+            }
+            if let playoutObservation {
+                try write(playoutObservation, as: playoutObservationName, in: directory)
             }
             let destination = trialName(runID)
             guard fsync(directory) == 0,
@@ -182,7 +187,7 @@ nonisolated enum NativeVoiceSameFrameFiles {
         guard fstat(opened, &expected) == 0, fstatat(folder, name, &actual, AT_SYMLINK_NOFOLLOW) == 0,
               actual.st_dev == expected.st_dev, actual.st_ino == expected.st_ino
         else { throw CocoaError(.fileWriteNoPermission) }
-        for fileName in [wavName, beforeWAVName, observationName, jsonName] {
+        for fileName in [wavName, beforeWAVName, observationName, playoutObservationName, jsonName] {
             if unlinkat(opened, fileName, 0) != 0, errno != ENOENT {
                 throw currentError()
             }

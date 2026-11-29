@@ -89,7 +89,8 @@ mkdir -p "$output"
 observation_patch=''
 if [[ $mode == observed ]]; then
     # The official builder resets tracked files, but a failed build can leave these generated headers.
-    for mapping in Trace.h:aftelle_trace.h TraceInternal.h:aftelle_trace_internal.h; do
+    for mapping in Trace.h:aftelle_trace.h TraceInternal.h:aftelle_trace_internal.h \
+        PlayoutTrace.h:aftelle_playout_trace.h PlayoutTraceInternal.h:aftelle_playout_trace_internal.h; do
         header="$src/modules/audio_processing/aec3/${mapping#*:}"
         if [[ -e $header || -L $header ]]; then
             [[ ! -L $header ]] && cmp -s "$here/${mapping%%:*}" "$header" ||
@@ -103,8 +104,15 @@ from pathlib import Path
 import sys
 
 here, output = map(Path, sys.argv[1:])
-patch = (here / 'webrtc-7c1a802.patch').read_text(encoding='utf-8').rstrip('\n') + '\n'
-for name, sdk_file in [('Trace.h', 'aftelle_trace.h'), ('TraceInternal.h', 'aftelle_trace_internal.h')]:
+patch = ''.join(
+    (here / name).read_text(encoding='utf-8').rstrip('\n') + '\n'
+    for name in ('webrtc-7c1a802.patch', 'webrtc-7c1a802-playout.patch')
+)
+for name, sdk_file in (
+    ('Trace.h', 'aftelle_trace.h'), ('TraceInternal.h', 'aftelle_trace_internal.h'),
+    ('PlayoutTrace.h', 'aftelle_playout_trace.h'),
+    ('PlayoutTraceInternal.h', 'aftelle_playout_trace_internal.h'),
+):
     path = f'modules/audio_processing/aec3/{sdk_file}'
     lines = (here / name).read_text(encoding='utf-8').splitlines()
     patch += f'diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n'
@@ -142,6 +150,7 @@ cp "$slice/args.gn" "$output/args.gn"
         "$(digest "$output/LiveKitWebRTC.framework/LiveKitWebRTC")" \
         "$(digest "$output/args.gn")" "$(digest "$src/DEPS")"
     if [[ -n $observation_patch ]]; then
+        printf 'playout_observation_abi=1\n'
         printf 'observation_patch_sha256=%s\n' "$(digest "$observation_patch")"
     fi
     xcodebuild -version

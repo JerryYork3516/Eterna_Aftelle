@@ -405,6 +405,7 @@ private struct NativeVoiceSameFrameLabView: View {
     @State private var wav: Data?
     @State private var beforeWAV: Data?
     @State private var observation: Data?
+    @State private var playoutObservation: Data?
     @State private var savedFolder: URL?
     @State private var saveStatus: SaveStatus = .idle
     @State private var status = "choose"
@@ -537,6 +538,7 @@ private struct NativeVoiceSameFrameLabView: View {
             wav = nil
             beforeWAV = nil
             observation = nil
+            playoutObservation = nil
         }
         .alert(String(localized: "nativeVoiceSameFrame.title"), isPresented: $consent) {
             Button(String(localized: "nativeVoiceAcousticLab.start")) {
@@ -545,6 +547,7 @@ private struct NativeVoiceSameFrameLabView: View {
                 wav = nil
                 beforeWAV = nil
                 observation = nil
+                playoutObservation = nil
                 savedFolder = nil
                 saveStatus = .idle
                 status = "starting"
@@ -633,6 +636,9 @@ private struct NativeVoiceSameFrameLabView: View {
     private var consentMessage: String {
         #if NATIVE_VOICE_LIVEKIT_AEC3
         if let liveKit {
+            if liveKit.recordsPlayoutObservation {
+                return String(localized: "nativeVoiceSameFrame.liveKitPlayoutObservationConsent")
+            }
             if liveKit.recordsNativeObservation {
                 return String(localized: "nativeVoiceSameFrame.liveKitObservationConsent")
             }
@@ -774,6 +780,7 @@ private extension NativeVoiceSameFrameLabView {
             wav = result.wav
             beforeWAV = result.beforeWAV
             observation = result.observation
+            playoutObservation = result.playoutObservation
             report = export
             status = "finished"
         } catch let failure as NativeVoiceLiveKitLab.TrialFailure {
@@ -960,13 +967,15 @@ private extension NativeVoiceSameFrameLabView {
         let audio = wav
         let beforeAudio = beforeWAV
         let trace = observation
+        let playoutTrace = playoutObservation
         guard (audio == nil) == (report.captureWAVSHA256 == nil) else {
             saveStatus = .failed
             return
         }
         #if NATIVE_VOICE_LIVEKIT_AEC3
         guard (beforeAudio == nil) == (report.liveKitEvidence?.beforeWAVSHA256 == nil),
-              (trace == nil) == (report.liveKitEvidence?.observationSHA256 == nil) else {
+              (trace == nil) == (report.liveKitEvidence?.observationSHA256 == nil),
+              (playoutTrace == nil) == (report.liveKitEvidence?.playoutObservationSHA256 == nil) else {
             saveStatus = .failed
             return
         }
@@ -979,13 +988,14 @@ private extension NativeVoiceSameFrameLabView {
                     encoder.outputFormatting = [.sortedKeys]
                     return try AppController.saveSameFrameLocalExport(
                         json: encoder.encode(report), wav: audio, beforeWAV: beforeAudio,
-                        observation: trace, runID: report.runID
+                        observation: trace, playoutObservation: playoutTrace, runID: report.runID
                     )
                 }.value
                 savedFolder = directory
                 wav = nil
                 beforeWAV = nil
                 observation = nil
+                playoutObservation = nil
                 saveStatus = .saved
             } catch {
                 saveStatus = .failed

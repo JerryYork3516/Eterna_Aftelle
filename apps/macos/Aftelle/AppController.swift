@@ -10373,11 +10373,12 @@ extension AppController {
     }
 
     nonisolated static func saveSameFrameLocalExport(
-        json: Data, wav: Data?, beforeWAV: Data?, observation: Data?, runID: UUID
+        json: Data, wav: Data?, beforeWAV: Data?, observation: Data?, playoutObservation: Data?, runID: UUID
     ) throws -> URL {
         try withSameFrameExportFolder { folder, url in
             try NativeVoiceSameFrameFiles.publish(
-                json: json, wav: wav, beforeWAV: beforeWAV, observation: observation, runID: runID, in: folder
+                json: json, wav: wav, beforeWAV: beforeWAV, observation: observation,
+                playoutObservation: playoutObservation, runID: runID, in: folder
             )
             return url.appendingPathComponent(NativeVoiceSameFrameFiles.trialName(runID), isDirectory: true)
         }

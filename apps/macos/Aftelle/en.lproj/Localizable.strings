@@ -738,6 +738,7 @@
 "nativeVoiceSameFrame.liveKitRetain" = "Retain 15-second microphone recordings before and after processing";
 "nativeVoiceSameFrame.liveKitConsent" = "Start a 15-second local microphone and speaker trial. The probe temporarily stages both microphone recordings in a private folder on this Mac. Select Save after the trial to keep both WAVs and the technical record.";
 "nativeVoiceSameFrame.liveKitObservationConsent" = "Start a 15-second local microphone and speaker trial. The probe temporarily stages both recordings, internal AEC3 audio, and technical evidence in a private folder on this Mac. Select Save after the trial to keep these files.";
+"nativeVoiceSameFrame.liveKitPlayoutObservationConsent" = "Start a 15-second local microphone and speaker trial. Both recordings, internal AEC3 audio, and PCM and timestamps from the three playback points are staged in a private folder on this Mac. Select Save after the trial to keep these files.";
 "nativeVoiceSameFrame.liveKitSimulationConsent" = "Exercise the trial prompts and stop control with simulated events and a synthetic recording.";
 "nativeVoiceSameFrame.liveKitOverlap" = "The resident is playing. Keep speaking.";
 "nativeVoiceSameFrame.liveKitRecovery" = "The resident is finishing. Keep speaking until the stop prompt.";

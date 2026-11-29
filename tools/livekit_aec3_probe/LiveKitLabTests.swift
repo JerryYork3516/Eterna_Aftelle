@@ -28,6 +28,7 @@ struct LiveKitLabTests {
         precondition(result.wav.count == 44 + 15 * 24_000 * 2)
         precondition(result.beforeWAV.count == result.wav.count)
         precondition(result.observation == nil && result.evidence.observationSHA256 == nil)
+        precondition(result.playoutObservation == nil && result.evidence.playoutObservationSHA256 == nil)
         precondition(result.evidence.status == .simulated)
         precondition(UUID(uuidString: result.evidence.runID) != nil)
         precondition(result.evidence.wavSHA256?.count == 64)
@@ -51,6 +52,17 @@ struct LiveKitLabTests {
         precondition(simulated.canStart)
         await simulated.stopForTermination()
         precondition(!simulated.canStart)
+        if CommandLine.arguments.count == 2 {
+            let trace = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+            let runID = "19C93D77-B459-4AC5-8003-FDE6EF438615"
+            precondition(NativeVoiceLiveKitLab.isCompletePlayoutObservation(trace, runID: runID))
+            precondition(!NativeVoiceLiveKitLab.isCompletePlayoutObservation(trace, runID: result.evidence.runID))
+            precondition(!NativeVoiceLiveKitLab.isCompletePlayoutObservation(Data(trace.dropLast()), runID: runID))
+            var missingLane = trace
+            missingLane.replaceSubrange(56..<60, with: [0, 0, 0, 0])
+            precondition(!NativeVoiceLiveKitLab.isCompletePlayoutObservation(missingLane, runID: runID))
+            print("playout_archive_run_identity_and_bounds=PASS")
+        }
         print("livekit_ui_simulated_cues_consent_stop_and_retention=PASS device_io_attempted=0")
     }
 }

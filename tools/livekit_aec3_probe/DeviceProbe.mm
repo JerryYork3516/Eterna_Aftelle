@@ -6,6 +6,9 @@
 #ifdef AFTELLE_AEC3_LAB_OBSERVATION
 #include "observation/ObservationCapture.h"
 #endif
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+#include "observation/PlayoutCapture.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -131,6 +134,9 @@ struct DevicePcm {
   uint64_t lastTapHostTime = 0;
   size_t firstTapOffset = 0;
   size_t lastTapOffset = 0;
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  probe::PlayoutMixerWriter playoutMixer = nullptr;
+#endif
 };
 
 void FeedRender(DevicePcm &pcm, float *samples, size_t frames, size_t rate) {
@@ -280,6 +286,9 @@ void ObserveTap(DevicePcm &pcm, AVAudioPCMBuffer *buffer, AVAudioTime *time) {
   pcm.tapChannels = channels;
   pcm.tapSampleFormat = format.commonFormat;
   pcm.tapInterleaved = format.isInterleaved;
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  probe::RecordPlayoutTap(pcm.playoutMixer, buffer, time);
+#endif
   const auto *list = buffer.audioBufferList;
   const auto hostTime = time.isHostTimeValid ? time.hostTime : 0;
   switch (format.commonFormat) {
@@ -1136,6 +1145,13 @@ int RunDevice(int argc, const char *argv[], const char *sdkImage) {
     return 1;
   }
 #endif
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  const std::string playoutPath = std::string(argv[4]) + ".playout.bin";
+  if (!probe_wave::CheckCapturePath(playoutPath.c_str(), error)) {
+    FailMessage(error);
+    return 1;
+  }
+#endif
   std::vector<int16_t> resident;
   probe_route::Target target;
   if (!probe_wave::LoadResident(argv[3], resident, error) ||
@@ -1167,15 +1183,35 @@ int RunDevice(int argc, const char *argv[], const char *sdkImage) {
     return 1;
   }
 #endif
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  probe::PlayoutCapture playout;
+  if (!playout.Attach(sdkImage, argv[5])) {
+    FailMessage("playout observation attachment failed");
+    return 1;
+  }
+  pcm->playoutMixer = playout.mixer;
+#endif
   if (!ui) std::puts("15 秒试验即将开始。看到提示再讲话，Ctrl-C 取消。");
   const bool qualified = RunHardware(target, pcm);
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  if (!playout.Detach()) {
+    FailMessage("playout observation drain failed");
+    return 1;
+  }
+#endif
 #ifdef AFTELLE_AEC3_LAB_OBSERVATION
   if (!observation.Detach()) {
     FailMessage("observation drain or record capacity failed");
     return 1;
   }
 #endif
-  const bool evidenceComplete = qualified && EvidenceComplete(*pcm);
+  bool evidenceComplete = qualified && EvidenceComplete(*pcm);
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  if (qualified && !playout.Complete()) {
+    FailMessage("playout observation incomplete");
+    evidenceComplete = false;
+  }
+#endif
   if (ui) {
     const int inputVp = pcm->observedInputVoiceProcessing;
     if (inputVp >= 0) std::printf("fact_vp_input_node_active=%d\n", inputVp);
@@ -1202,6 +1238,12 @@ int RunDevice(int argc, const char *argv[], const char *sdkImage) {
 #ifdef AFTELLE_AEC3_LAB_OBSERVATION
   if (!observation.Write(observationPath.c_str())) {
     FailMessage("observation export failed");
+    return 1;
+  }
+#endif
+#ifdef AFTELLE_AEC3_LAB_PLAYOUT
+  if (!playout.Write(playoutPath.c_str())) {
+    FailMessage("playout observation export failed");
     return 1;
   }
 #endif

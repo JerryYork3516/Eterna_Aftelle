@@ -9,6 +9,7 @@ final class NativeVoiceLiveKitLab {
         let wav: Data
         let beforeWAV: Data
         let observation: Data?
+        let playoutObservation: Data?
         let residentSHA256: String
         let evidence: Evidence
     }
@@ -40,6 +41,7 @@ final class NativeVoiceLiveKitLab {
         var wavSHA256: String?
         var beforeWAVSHA256: String? = nil
         var observationSHA256: String? = nil
+        var playoutObservationSHA256: String? = nil
         let helperSHA256: String?
         let frameworkSHA256: String?
         let echoedRunIDVerified: Bool
@@ -222,7 +224,11 @@ final class NativeVoiceLiveKitLab {
         "capture write failed": "capture_write_failed",
         "same-image observation attachment failed": "observation_attachment_failed",
         "observation drain or record capacity failed": "observation_drain_or_capacity_failed",
-        "observation export failed": "observation_export_failed"
+        "observation export failed": "observation_export_failed",
+        "playout observation attachment failed": "playout_observation_attachment_failed",
+        "playout observation drain failed": "playout_observation_drain_failed",
+        "playout observation incomplete": "playout_observation_incomplete",
+        "playout observation export failed": "playout_observation_export_failed"
     ]
 
     private let probeDir: URL
@@ -237,6 +243,10 @@ final class NativeVoiceLiveKitLab {
     var recordsNativeObservation: Bool {
         !isSimulation && FileManager.default.isReadableFile(
             atPath: probeDir.appendingPathComponent("observation-build.txt").path)
+    }
+    var recordsPlayoutObservation: Bool {
+        recordsNativeObservation && FileManager.default.isReadableFile(
+            atPath: probeDir.appendingPathComponent("playout-observation-build.txt").path)
     }
     var canStart: Bool {
         !terminating && !operationInProgress &&
@@ -333,7 +343,7 @@ final class NativeVoiceLiveKitLab {
                 childExitStatus: nil, childSignal: nil, facts: [:], failures: [],
                 redactedOutputLines: 0
             )
-            return Result(wav: signal, beforeWAV: signal, observation: nil,
+            return Result(wav: signal, beforeWAV: signal, observation: nil, playoutObservation: nil,
                           residentSHA256: "SIMULATED", evidence: evidence)
         }
 
@@ -432,11 +442,25 @@ final class NativeVoiceLiveKitLab {
         } else {
             observation = nil
         }
+        let playoutObservation: Data?
+        if recordsPlayoutObservation {
+            let sidecar = capture.appendingPathExtension("playout.bin")
+            let limit = 80 + 3 * (16_384 * 96 + 6 * 1_048_576)
+            guard let bytes = try? Self.readRegularFile(sidecar, limit: limit),
+                  Self.isCompletePlayoutObservation(bytes, runID: evidence.runID) else {
+                evidence.failures.append("playout_observation_invalid")
+                throw TrialFailure(evidence: evidence)
+            }
+            playoutObservation = bytes
+            evidence.playoutObservationSHA256 = Self.sha256(bytes)
+        } else {
+            playoutObservation = nil
+        }
         evidence.status = .completed
         evidence.wavSHA256 = Self.sha256(wav)
         evidence.beforeWAVSHA256 = Self.sha256(before)
         return Result(wav: wav, beforeWAV: before, observation: observation,
-                      residentSHA256: evidence.residentSHA256, evidence: evidence)
+                      playoutObservation: playoutObservation, residentSHA256: evidence.residentSHA256, evidence: evidence)
     }
 
     func stopForTermination() async {
@@ -777,6 +801,26 @@ final class NativeVoiceLiveKitLab {
         }
         return header[0] == 1 && header[1] == 1_984 && (1...90_000).contains(header[2]) &&
             (1...8_000).contains(header[3]) && bytes.count == 16 + header[1] * (header[2] + header[3])
+    }
+
+    nonisolated static func isCompletePlayoutObservation(_ bytes: Data, runID: String) -> Bool {
+        let start = bytes.startIndex
+        guard bytes.count >= 80, bytes[(start + 20)..<(start + 56)].elementsEqual(runID.utf8) else { return false }
+        func word(_ offset: Int) -> Int {
+            let index = start + offset
+            return bytes[index..<index + 4].enumerated().reduce(0) { $0 | (Int($1.element) << (8 * $1.offset)) }
+        }
+        guard word(0) == 0x4c504641, word(4) == 1, word(8) == 96, word(12) > 0, word(16) > 0 else {
+            return false
+        }
+        var expected = 80
+        for lane in 0..<3 {
+            let count = word(56 + 8 * lane)
+            let pcmBytes = word(60 + 8 * lane)
+            guard (1...16_384).contains(count), (1...(6 * 1_048_576)).contains(pcmBytes) else { return false }
+            expected += count * 96 + pcmBytes
+        }
+        return bytes.count == expected
     }
 
     private nonisolated static func isCompleteWAV(_ wav: Data, atRate expectedRate: Int? = nil) -> Bool {
