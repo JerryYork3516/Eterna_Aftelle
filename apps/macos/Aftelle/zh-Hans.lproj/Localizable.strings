@@ -732,3 +732,11 @@
 "nativeVoiceSameFrame.historyStopped" = "本臂已停止。";
 "nativeVoiceSameFrame.historyWrongWAV" = "请选择本实验固定的原幅居民 WAV。";
 "nativeVoiceSameFrame.historyConsent" = "运行一次约 30 秒的本机起音实验。请依讲话和停讲提示操作。仅可留存目标段 15 秒录音，保存需在本机另行操作。";
+
+"nativeVoiceSameFrame.liveKitTitle" = "LiveKitWebRTC · 软件 AEC3";
+"nativeVoiceSameFrame.liveKitSimulation" = "LiveKitWebRTC · 模拟交互";
+"nativeVoiceSameFrame.liveKitRetain" = "保留 15 秒软件 AEC3 处理后麦克风录音";
+"nativeVoiceSameFrame.liveKitConsent" = "开始一次 15 秒本地麦克风和扬声器实验。麦克风录音暂存在本机私有目录。实验完成后，只有点击保存才会保留 WAV 和技术记录。";
+"nativeVoiceSameFrame.liveKitSimulationConsent" = "用合成事件检查实验提示和停止控制。此次模拟使用合成录音。";
+"nativeVoiceSameFrame.liveKitOverlap" = "居民正在播放。请继续讲话。";
+"nativeVoiceSameFrame.liveKitRecovery" = "居民播放即将结束。请继续讲话，等待停止提示。";

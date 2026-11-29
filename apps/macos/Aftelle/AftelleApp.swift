@@ -4,6 +4,9 @@ import SwiftUI
 #if DEBUG && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && APPLE_NATIVE_VOICE_P4_DEVICE_AUTHORIZED && APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED
 @preconcurrency import AVFoundation
 import UniformTypeIdentifiers
+#if NATIVE_VOICE_LIVEKIT_AEC3
+import CryptoKit
+#endif
 #endif
 
 @MainActor
@@ -38,6 +41,21 @@ private enum AftelleEntry {
     static func main() {
         #if DEBUG
             let arguments = ProcessInfo.processInfo.arguments
+            if arguments.dropFirst().contains(where: {
+                $0 == "--livekit-aec3-lab" || $0.hasPrefix("--livekit-aec3-lab=")
+            }) {
+                #if NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && APPLE_NATIVE_VOICE_P4_DEVICE_AUTHORIZED && APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED && NATIVE_VOICE_LIVEKIT_AEC3
+                    if let expected = Bundle.main.resourceURL?.appendingPathComponent("LiveKitProbe"),
+                       arguments.count >= 3,
+                       URL(fileURLWithPath: arguments[2]).resolvingSymlinksInPath().path
+                           == expected.resolvingSymlinksInPath().path,
+                       let lab = NativeVoiceLiveKitLab.parse(arguments) {
+                        NativeVoiceLiveKitLabApp.lab = lab
+                        NativeVoiceLiveKitLabApp.main()
+                    }
+                #endif
+                return
+            }
             #if NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS
                 if NativeVoiceSameFrameLaunch.isRequested(arguments) {
                     #if APPLE_NATIVE_VOICE_P4_DEVICE_AUTHORIZED && APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED
@@ -337,6 +355,48 @@ private struct NativeVoiceSameFrameLabApp: App {
     }
 }
 
+#if NATIVE_VOICE_LIVEKIT_AEC3
+@MainActor
+private final class NativeVoiceLiveKitTermination: NSObject, NSApplicationDelegate {
+    private var stopping = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let lab = NativeVoiceLiveKitLabApp.lab else { return .terminateNow }
+        guard !stopping else { return .terminateLater }
+        stopping = true
+        Task { @MainActor in
+            await lab.stopForTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+private func liveKitLabLog(_ line: String) {
+    FileHandle.standardOutput.write(Data((line + "\n").utf8))
+}
+
+private struct NativeVoiceLiveKitLabApp: App {
+    static var lab: NativeVoiceLiveKitLab?
+    @NSApplicationDelegateAdaptor(NativeVoiceLiveKitTermination.self) private var delegate
+
+    var body: some Scene {
+        Window(String(localized: "nativeVoiceSameFrame.title"), id: "native-voice-same-frame") {
+            NativeVoiceSameFrameLabView(liveKit: Self.lab)
+                .task {
+                    NSApp.activate()
+                    try? await Task.sleep(for: .milliseconds(150))
+                    if NSApp.windows.contains(where: { $0.isVisible }) {
+                        liveKitLabLog("livekit_ui_window=visible")
+                    }
+                }
+        }
+        .defaultSize(width: 460, height: 260)
+        .windowResizability(.contentMinSize)
+    }
+}
+#endif
+
 private struct NativeVoiceSameFrameLabView: View {
     @State private var resident: Data?
     @State private var fileName: String?
@@ -356,6 +416,15 @@ private struct NativeVoiceSameFrameLabView: View {
     @State private var experimentID = UUID()
     private let backend = NativeVoiceSameFrameLaunch.backendTag(ProcessInfo.processInfo.arguments)
     private let isOnsetHistory = NativeVoiceSameFrameLaunch.isOnsetHistory(ProcessInfo.processInfo.arguments)
+
+    #if NATIVE_VOICE_LIVEKIT_AEC3
+    private let liveKit: NativeVoiceLiveKitLab?
+    @State private var liveKitPreflight: [String: String] = [:]
+
+    init(liveKit: NativeVoiceLiveKitLab? = nil) {
+        self.liveKit = liveKit
+    }
+    #endif
 
     private enum SaveStatus { case idle, saving, saved, failed }
 
@@ -377,8 +446,8 @@ private struct NativeVoiceSameFrameLabView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if backend != nil {
-                Text(verbatim: isSplitAUHAL ? "AUHAL + AUVoiceProcessingIO" : "AUVoiceProcessingIO")
+            if let label = backendLabel {
+                Text(verbatim: label)
             }
             if let directFailure {
                 let candidate = isSplitAUHAL ? "SPLIT_AUHAL_CANDIDATE" : "DIRECT_VPIO_CANDIDATE"
@@ -402,7 +471,7 @@ private struct NativeVoiceSameFrameLabView: View {
             if let fileName {
                 Text(fileName).textSelection(.enabled)
             }
-            Toggle(String(localized: "nativeVoiceSameFrame.retainWAV"), isOn: $retainWAV)
+            Toggle(retainWAVLabel, isOn: $retainWAV)
                 .disabled(task != nil || saveStatus == .saving || localStorageReady != true)
             Text(storageStatus)
                 .foregroundStyle(.secondary)
@@ -412,7 +481,7 @@ private struct NativeVoiceSameFrameLabView: View {
                 Button(String(localized: "nativeVoiceAcousticLab.start")) { consent = true }
                     .disabled(
                         task != nil || resident == nil || saveStatus == .saving || localStorageReady != true
-                            || directCleanup?.failed == true
+                            || directCleanup?.failed == true || liveKitStartBlocked
                             || (isOnsetHistory && (!retainWAV || splitAUHALCleanup?.failed == true))
                     )
                 Button(String(localized: "nativeVoiceAcousticLab.stop")) { task?.cancel() }
@@ -429,6 +498,19 @@ private struct NativeVoiceSameFrameLabView: View {
                 (try? AppController.preflightSameFrameLocalExport()) != nil
             }.value
         }
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        .task(id: resident) {
+            guard let liveKit else { return }
+            liveKitPreflight = [:]
+            let result = await liveKit.preflight(resident)
+            guard !Task.isCancelled else { return }
+            liveKitPreflight = result
+            liveKitLabLog("livekit_ui_preflight=\(result.isEmpty ? "unavailable" : "complete")")
+            for key in result.keys.sorted() {
+                liveKitLabLog("\(key)=\(result[key] ?? "unknown")")
+            }
+        }
+        #endif
         .onDisappear {
             task?.cancel()
             if savedFolder == nil {
@@ -438,7 +520,7 @@ private struct NativeVoiceSameFrameLabView: View {
         }
         .alert(String(localized: "nativeVoiceSameFrame.title"), isPresented: $consent) {
             Button(String(localized: "nativeVoiceAcousticLab.start")) {
-                guard task == nil, localStorageReady == true, let resident else { return }
+                guard task == nil, localStorageReady == true, !liveKitStartBlocked, let resident else { return }
                 report = nil
                 wav = nil
                 savedFolder = nil
@@ -452,14 +534,56 @@ private struct NativeVoiceSameFrameLabView: View {
             }
             Button(String(localized: "nativeVoiceAcousticEvidence.cancel"), role: .cancel) {}
         } message: {
-            if isOnsetHistory {
-                Text(String(localized: "nativeVoiceSameFrame.historyConsent"))
-            } else {
-                Text(retainWAV
-                    ? String(localized: "nativeVoiceSameFrame.wavConsent")
-                    : String(localized: "nativeVoiceSameFrame.consent"))
-            }
+            Text(consentMessage)
         }
+    }
+
+    private var backendLabel: String? {
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        if let liveKit {
+            return liveKit.isSimulation
+                ? String(localized: "nativeVoiceSameFrame.liveKitSimulation")
+                : String(localized: "nativeVoiceSameFrame.liveKitTitle")
+        }
+        #endif
+        guard backend != nil else { return nil }
+        return isSplitAUHAL ? "AUHAL + AUVoiceProcessingIO" : "AUVoiceProcessingIO"
+    }
+
+    private var liveKitStartBlocked: Bool {
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        if let liveKit {
+            guard retainWAV, liveKit.canStart else { return true }
+            if liveKit.isSimulation { return false }
+            let checks = [
+                "preflight_route": "ready", "preflight_mic": "authorized", "preflight_mic_mode": "standard",
+                "preflight_resident": "ready", "preflight_storage": "ready", "preflight_apm": "verified_stopped"
+            ]
+            return checks.contains { liveKitPreflight[$0.key] != $0.value }
+        }
+        #endif
+        return false
+    }
+
+    private var retainWAVLabel: String {
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        if liveKit != nil { return String(localized: "nativeVoiceSameFrame.liveKitRetain") }
+        #endif
+        return String(localized: "nativeVoiceSameFrame.retainWAV")
+    }
+
+    private var consentMessage: String {
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        if let liveKit {
+            return liveKit.isSimulation
+                ? String(localized: "nativeVoiceSameFrame.liveKitSimulationConsent")
+                : String(localized: "nativeVoiceSameFrame.liveKitConsent")
+        }
+        #endif
+        if isOnsetHistory { return String(localized: "nativeVoiceSameFrame.historyConsent") }
+        return retainWAV
+            ? String(localized: "nativeVoiceSameFrame.wavConsent")
+            : String(localized: "nativeVoiceSameFrame.consent")
     }
 
     private var historyControls: some View {
@@ -499,6 +623,11 @@ private struct NativeVoiceSameFrameLabView: View {
                     ? String(localized: "nativeVoiceSameFrame.wavReady")
                     : String(localized: "nativeVoiceSameFrame.wavIncomplete"))
             }
+            #if NATIVE_VOICE_LIVEKIT_AEC3
+            if liveKit != nil, wav != nil {
+                Text(String(localized: "nativeVoiceSameFrame.wavReady"))
+            }
+            #endif
             Button(wav == nil
                 ? String(localized: "nativeVoiceSameFrame.export")
                 : String(localized: "nativeVoiceSameFrame.exportWAV")) { export(report) }
@@ -531,6 +660,12 @@ private struct NativeVoiceSameFrameLabView: View {
 private extension NativeVoiceSameFrameLabView {
     func run(_ bookmark: Data, retainWAV: Bool) async {
         defer { task = nil }
+        #if NATIVE_VOICE_LIVEKIT_AEC3
+        if let liveKit {
+            await runLiveKit(liveKit, bookmark: bookmark, retainWAV: retainWAV)
+            return
+        }
+        #endif
         guard let source = try? AppController.readSameFrameResidentWAV(bookmark),
               source.pcm.count <= 12 * 48000
         else {
@@ -554,6 +689,40 @@ private extension NativeVoiceSameFrameLabView {
             await runOrdinarySameFrame(source, using: graph, cleanup: cleanup, retainWAV: retainWAV)
         }
     }
+
+    #if NATIVE_VOICE_LIVEKIT_AEC3
+    func runLiveKit(_ lab: NativeVoiceLiveKitLab, bookmark: Data, retainWAV: Bool) async {
+        do {
+            let result = try await lab.run(bookmark, retainWAV: retainWAV) { phase in
+                switch phase {
+                case "solo": status = "speak"
+                case "overlap": status = "liveKitOverlap"
+                case "recovery": status = "liveKitRecovery"
+                case "quiet": status = "quiet"
+                case "stopping": status = "ending"
+                default: break
+                }
+                liveKitLabLog("livekit_ui_cue=\(phase)")
+            }
+            try Task.checkCancellation()
+            let digest = SHA256.hash(data: result.wav).map { String(format: "%02x", $0) }.joined()
+            wav = result.wav
+            report = DiagnosticExport(
+                runID: UUID(), residentWAVSHA256: result.residentSHA256,
+                buildBinarySHA256: AppController.sameFrameBuildSHA256(),
+                backend: lab.isSimulation ? "livekit_simulation" : "livekit_webrtc_aec3",
+                directVPIOCleanup: nil, splitAUHALCleanup: nil, outcome: "finished",
+                transport: nil, captureWAV: nil, captureWAVSHA256: digest
+            )
+            status = "finished"
+        } catch is CancellationError {
+            status = "historyStopped"
+        } catch {
+            status = "failed"
+        }
+        liveKitLabLog("livekit_ui_outcome=\(status)")
+    }
+    #endif
 
     func runOrdinarySameFrame(
         _ source: (pcm: Data, sha256: String), using graph: AppleNativeVoiceTransport,

@@ -15,12 +15,8 @@ namespace {
 constexpr size_t maxResidentBytes = 1024 * 1024;
 constexpr size_t maxResidentFrames = 7 * residentRate;
 constexpr uint32_t maxCaptureSeconds = 16;
-constexpr std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> residentDigest{
-    0x77, 0x4e, 0x45, 0x0c, 0xe1, 0xff, 0x92, 0x40,
-    0x20, 0x51, 0xf8, 0x9a, 0xe4, 0xfd, 0x53, 0x7d,
-    0x74, 0x36, 0x7d, 0xe5, 0xff, 0x9c, 0x2f, 0x92,
-    0x67, 0x0b, 0xa0, 0xf6, 0x63, 0x7d, 0x47, 0xea,
-};
+constexpr char residentDigest[] = "774e450ce1ff92402051f89ae4fcd537d74367deff9c2f92670ba0f6637d47ea";
+static_assert(sizeof(residentDigest) == 2 * CC_SHA256_DIGEST_LENGTH + 1);
 
 struct File {
   explicit File(int value) : fd(value) {}
@@ -210,7 +206,12 @@ bool LoadResident(const char *path, std::vector<int16_t> &mono24k, const char *&
 
   std::array<uint8_t, CC_SHA256_DIGEST_LENGTH> actual{};
   CC_SHA256(wave.data(), static_cast<CC_LONG>(wave.size()), actual.data());
-  if (actual != residentDigest) return Reject("resident asset SHA-256 mismatch", error);
+  constexpr char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < actual.size(); ++i) {
+    if (residentDigest[2 * i] != hex[actual[i] >> 4] || residentDigest[2 * i + 1] != hex[actual[i] & 15]) {
+      return Reject("resident asset SHA-256 mismatch", error);
+    }
+  }
   return DecodeResident(wave, mono24k, error);
 }
 

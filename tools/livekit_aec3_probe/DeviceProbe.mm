@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <poll.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -21,6 +25,7 @@ constexpr int scoreSeconds = 15;
 constexpr size_t maxCaptureRate = 48000;
 constexpr std::array<size_t, 4> renderRates{8000, 16000, 32000, 48000};
 constexpr NSInteger rejectGraph = -7702;
+constexpr char uiStartLine[] = "start-authorized-local-recording\n";
 constexpr std::array<AudioObjectPropertyAddress, 2> defaultRouteProperties{{
     {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
     {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
@@ -61,8 +66,10 @@ class CallbackLease {
   const bool admitted;
 };
 
+bool OwnerPresent(pid_t owner) { return owner > 1 && getppid() == owner; }
+
 struct DevicePcm {
-  explicit DevicePcm(const std::vector<int16_t> &resident) {
+  explicit DevicePcm(const std::vector<int16_t> &resident, pid_t uiOwner = 0) : uiOwner(uiOwner) {
     for (size_t i = 0; i < renderRates.size(); ++i) {
       render[i] = probe::ResampleFixture(resident, renderRates[i]);
     }
@@ -74,6 +81,9 @@ struct DevicePcm {
     fault.compare_exchange_strong(expected, error);
   }
 
+  bool Cancelled() const { return probe::interrupted || (uiOwner && !OwnerPresent(uiOwner)); }
+
+  const pid_t uiOwner;
   CallbackGate gate;
   std::array<std::vector<int16_t>, renderRates.size()> render;
   std::vector<int16_t> capture = std::vector<int16_t>(scoreSeconds * maxCaptureRate);
@@ -306,7 +316,7 @@ bool StandardMicMode() {
               willEnableEngine:(AVAudioEngine *)engine isPlayoutEnabled:(BOOL)playout
             isRecordingEnabled:(BOOL)recording isVoiceProcessingEnabled:(BOOL)voiceProcessing {
   if (engine == _engine && playout && recording && !voiceProcessing && !_pcm->fault &&
-      !probe::interrupted) return 0;
+      !_pcm->Cancelled()) return 0;
   _pcm->Fail("ADM did not resolve a duplex graph with Apple VP off");
   return rejectGraph;
 }
@@ -339,8 +349,8 @@ bool StandardMicMode() {
                willStartEngine:(AVAudioEngine *)engine isPlayoutEnabled:(BOOL)playout
             isRecordingEnabled:(BOOL)recording {
   if (_attempted.exchange(true) || engine != _engine || !_mixer || !playout || !recording ||
-      _pcm->fault || probe::interrupted) {
-    _pcm->Fail("ADM restart or missing duplex path");
+      _pcm->fault || _pcm->Cancelled()) {
+    _pcm->Fail("ADM restart, cancellation or missing duplex path");
     return rejectGraph;
   }
   const char *error = nullptr;
@@ -363,8 +373,8 @@ bool StandardMicMode() {
       addObserverForName:AVAudioEngineConfigurationChangeNotification object:engine queue:nil
       usingBlock:^(NSNotification *notification) { pcm->Fail("AVAudioEngine configuration changed"); }];
   if (![self watchDefaults:pcm] || !probe_route::CheckEngine(engine, _target, _format, error) ||
-      _pcm->fault || probe::interrupted) {
-    _pcm->Fail(error ?: "cannot watch default Core Audio routes");
+      _pcm->fault || _pcm->Cancelled()) {
+    _pcm->Fail(error ?: "cannot watch default Core Audio routes or start was cancelled");
     return rejectGraph;
   }
   return 0;
@@ -484,9 +494,81 @@ bool FailMessage(const char *message) {
 }
 
 bool HasDeviceAuthorization(int argc, const char *argv[]) {
-  return argc == 5 && std::strcmp(argv[0], "--device") == 0 &&
+  return argc == 5 && (std::strcmp(argv[0], "--device") == 0 || std::strcmp(argv[0], "--device-ui") == 0) &&
       std::strcmp(argv[1], "--authorize-device") == 0 &&
       std::strcmp(argv[2], "--standard-mic-mode") == 0 && argv[3][0] == '/' && argv[4][0] == '/';
+}
+
+bool ReadUIAuthorization(int fd, pid_t owner) {
+  struct stat info{};
+  if (!OwnerPresent(owner) || fstat(fd, &info) != 0 || !S_ISFIFO(info.st_mode)) return false;
+
+  // Read the complete one-line message. The extra byte detects a trailing payload.
+  std::array<char, sizeof(uiStartLine)> received{};
+  size_t length = 0;
+  const auto deadline = Clock::now() + 5s;
+  while (!probe::interrupted && OwnerPresent(owner) && Clock::now() < deadline) {
+    pollfd input{fd, POLLIN, 0};
+    const int ready = poll(&input, 1, 50);
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready < 0 || (input.revents & (POLLERR | POLLNVAL))) return false;
+    if (!ready) continue;
+
+    const ssize_t count = read(fd, received.data() + length, received.size() - length);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    if (count < 0) return false;
+    if (count == 0) return length == sizeof(uiStartLine) - 1 && !probe::interrupted && OwnerPresent(owner);
+    length += static_cast<size_t>(count);
+    if (length == received.size() || std::memcmp(received.data(), uiStartLine, length) != 0) return false;
+  }
+  return false;
+}
+
+const char *MicrophoneStatus() {
+  switch ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]) {
+    case AVAuthorizationStatusAuthorized: return "authorized";
+    case AVAuthorizationStatusNotDetermined: return "not_determined";
+    case AVAuthorizationStatusDenied: return "denied";
+    case AVAuthorizationStatusRestricted: return "restricted";
+  }
+  return "unknown";
+}
+
+bool VerifyStandaloneApm() {
+  // Initializing a factory would configure HAL notifications. This preflight uses only the linked software APM.
+  LKRTCDefaultAudioProcessingModule *apm = [LKRTCDefaultAudioProcessingModule new];
+  probe::ConfigureApm(apm, true);
+  LKRTCAudioProcessingConfig *config = apm.config;
+  return config && config.isEchoCancellationEnabled && !config.isNoiseSuppressionEnabled &&
+      !config.isAutoGainControl1Enabled && !config.isAutoGainControl2Enabled && !config.isHighpassFilterEnabled;
+}
+
+void ReportPreflight(const char *gate, const char *state, const char *detail = nullptr) {
+  std::printf("preflight_%s=%s\n", gate, state);
+  if (detail) std::fprintf(stderr, "preflight_%s: %s\n", gate, detail);
+}
+
+int RunUIPreflight(const char *residentPath, const char *capturePath) {
+  const char *error = nullptr;
+  probe_route::Target target;
+  const bool routeReady = probe_route::SelectDefaults(target, error);
+  ReportPreflight("route", routeReady ? "ready" : "blocked", error);
+  ReportPreflight("mic", MicrophoneStatus());
+  ReportPreflight("mic_mode", StandardMicMode() ? "standard" : "nonstandard");
+
+  if (std::strcmp(residentPath, "-") == 0) {
+    ReportPreflight("resident", "missing");
+  } else {
+    std::vector<int16_t> resident;
+    const bool valid = probe_wave::LoadResident(residentPath, resident, error);
+    ReportPreflight("resident", valid ? "ready" : "invalid", error);
+  }
+
+  const bool storageReady = probe_wave::CheckCapturePath(capturePath, error);
+  ReportPreflight("storage", storageReady ? "ready" : "blocked", error);
+  ReportPreflight("apm", VerifyStandaloneApm() ? "verified_stopped" : "failed");
+  ReportPreflight("apm_scope", "standalone_factory_rechecked_at_device_start");
+  return 0;
 }
 
 bool WaitForMicAuthorization() {
@@ -518,19 +600,25 @@ bool WaitForDrain(DevicePcm &pcm) {
 
 template <typename Start, typename Score, typename Stop>
 bool RunTrial(DevicePcm &pcm, Start start, Score score, Stop stop) {
-  if (probe::interrupted) return false;
+  if (pcm.Cancelled()) return false;
   const bool started = start();
-  const bool accepted = started && !pcm.fault && !probe::interrupted && score();
+  const bool accepted = started && !pcm.fault && !pcm.Cancelled() && score();
   pcm.gate.Close();
+  if (pcm.uiOwner) std::puts("phase=stopping");
   const bool stopped = stop(started);
   const bool drained = WaitForDrain(pcm);
   std::printf("adm_stop_release=%d admitted_probe_callbacks_drained=%d\n", stopped, drained);
-  return accepted && stopped && drained && !pcm.fault && !probe::interrupted;
+  return accepted && stopped && drained && !pcm.fault && !pcm.Cancelled();
+}
+
+void Cue(const DevicePcm &pcm, const char *phase, const char *terminalMessage) {
+  if (pcm.uiOwner) std::printf("phase=%s\n", phase);
+  else std::puts(terminalMessage);
 }
 
 bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *adm,
               LKRTCDefaultAudioProcessingModule *apm, LKRTCPeerConnectionFactory *factory) {
-  if (!adm.isRecording || adm.isManualRenderingMode || !probe::PlatformPolicyOff(adm) ||
+  if (pcm.Cancelled() || !adm.isRecording || adm.isManualRenderingMode || !probe::PlatformPolicyOff(adm) ||
       !probe::ConfigMatches(apm, factory, true) || ![observer validateLive]) {
     return FailMessage("active device route, mode or native APM configuration did not qualify");
   }
@@ -539,10 +627,10 @@ bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *
   const auto start = Clock::now();
   auto nextRouteCheck = start + 100ms;
   if (!pcm.gate.Arm()) return false;
-  std::puts("开始。现在请独自持续朗读。");
+  Cue(pcm, "solo", "开始。现在请独自持续朗读。");
   bool recovering = false;
   bool quiet = false;
-  while (!pcm.fault && !probe::interrupted) {
+  while (!pcm.fault && !pcm.Cancelled()) {
     const auto now = Clock::now();
     const auto elapsed = now - start;
     if (now >= nextRouteCheck) {
@@ -550,16 +638,16 @@ bool RunScore(DevicePcm &pcm, DeviceObserver *observer, LKRTCAudioDeviceModule *
       nextRouteCheck = now + 100ms;
     }
     if (elapsed >= 3s && !pcm.play.exchange(true)) {
-      std::puts("居民开始播放。请继续朗读，保持双讲。");
+      Cue(pcm, "overlap", "居民开始播放。请继续朗读，保持双讲。");
     }
     if (pcm.endOfFixture && !recovering && !quiet) {
       recovering = true;
-      std::puts("居民播放即将结束。请继续朗读，观察声音恢复。");
+      Cue(pcm, "recovery", "居民播放即将结束。请继续朗读，观察声音恢复。");
     }
     if (elapsed >= 11s && !quiet) {
       if (!pcm.endOfFixture) return FailMessage("resident render-pre did not finish before quiet phase");
       quiet = true;
-      std::puts("请停止讲话，保持安静。");
+      Cue(pcm, "quiet", "请停止讲话，保持安静。");
     }
     const size_t rate = pcm.captureRate;
     if (elapsed >= 15s && rate && pcm.captured == scoreSeconds * rate) return [observer validateLive];
@@ -579,6 +667,7 @@ bool StopDevice(LKRTCAudioDeviceModule *adm, DeviceObserver *observer, bool star
 
 bool RunHardware(const probe_route::Target &target, const std::shared_ptr<DevicePcm> &owner) {
   auto &pcm = *owner;
+  if (pcm.Cancelled()) return false;
   @autoreleasepool {
     __attribute__((objc_precise_lifetime)) DeviceHook *render = [[DeviceHook alloc] initWithPcm:owner output:YES];
     __attribute__((objc_precise_lifetime)) DeviceHook *capture = [[DeviceHook alloc] initWithPcm:owner output:NO];
@@ -678,19 +767,48 @@ bool TestRollback() {
     return stoppedAfterStart;
   });
 
+  DevicePcm interruptedTrial({0});
+  bool stoppedAfterInterrupt = false;
+  const bool interruptedAccepted = RunTrial(interruptedTrial, [] { return true; }, [] {
+    return std::raise(SIGINT) == 0;
+  }, [&](bool started) {
+    stoppedAfterInterrupt = started && !interruptedTrial.gate.Arm();
+    return stoppedAfterInterrupt;
+  });
+  const bool signalObserved = probe::interrupted.exchange(false);
+
   CallbackGate gate;
   if (!gate.Arm() || !gate.Enter()) return false;
   gate.Close();
   const bool refused = !gate.Enter() && !gate.Drained();
   gate.Leave();
   return !accepted && !continued && rolledBack && !activated && stoppedAfterStart &&
-      refused && gate.Drained();
+      !interruptedAccepted && stoppedAfterInterrupt && signalObserved && refused && gate.Drained();
+}
+
+bool TestUIAuthorization() {
+  const auto owner = getppid();
+  const auto admits = [&](const char *message, pid_t expectedOwner) {
+    int pipeEnds[2];
+    if (pipe(pipeEnds) != 0) return false;
+    const auto length = std::strlen(message);
+    const bool wrote = write(pipeEnds[1], message, length) == static_cast<ssize_t>(length);
+    close(pipeEnds[1]);
+    const bool accepted = wrote && ReadUIAuthorization(pipeEnds[0], expectedOwner);
+    close(pipeEnds[0]);
+    return accepted;
+  };
+  return !admits("", owner) && !admits("start-authorized-local-recording", owner) &&
+      !admits("start-authorized-local-recording\nagain\n", owner) &&
+      !admits(uiStartLine, 1) && admits(uiStartLine, owner);
 }
 
 int SelfTest() {
   const char *missing[] = {"--device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
   const char *approved[] = {"--device", "--authorize-device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
+  const char *ui[] = {"--device-ui", "--authorize-device", "--standard-mic-mode", "/tmp/in", "/tmp/out"};
   if (HasDeviceAuthorization(4, missing) || !HasDeviceAuthorization(5, approved) ||
+      !HasDeviceAuthorization(5, ui) || !TestUIAuthorization() ||
       !TestRollback() || !TestPcm() || !probe_wave::SelfTest()) {
     FailMessage("device harness self-test");
     return 1;
@@ -702,9 +820,27 @@ int SelfTest() {
 int RunDevice(int argc, const char *argv[]) {
   using probe::interrupted;
   if (argc == 1 && std::strcmp(argv[0], "--device-self-test") == 0) return SelfTest();
-  if (!HasDeviceAuthorization(argc, argv) || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-    FailMessage("device mode requires both authorization flags, absolute paths and an interactive Terminal");
+  if (std::strcmp(argv[0], "--ui-preflight") == 0) {
+    if (argc == 3 && (argv[1][0] == '/' || std::strcmp(argv[1], "-") == 0) && argv[2][0] == '/') {
+      return RunUIPreflight(argv[1], argv[2]);
+    }
+    FailMessage("UI preflight requires absolute paths, or '-' for the resident asset");
     return 64;
+  }
+
+  const bool ui = std::strcmp(argv[0], "--device-ui") == 0;
+  if (!HasDeviceAuthorization(argc, argv) || (!ui && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)))) {
+    FailMessage("device mode requires both authorization flags and absolute paths; Terminal mode also requires a tty");
+    return 64;
+  }
+  if (ui && std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+    FailMessage("could not protect UI cleanup after the parent closes its pipes");
+    return 1;
+  }
+  const pid_t owner = ui ? getppid() : 0;
+  if (ui && !ReadUIAuthorization(STDIN_FILENO, owner)) {
+    FailMessage("UI device mode requires the exact authorization line and EOF from its parent control pipe");
+    return interrupted || !OwnerPresent(owner) ? 130 : 64;
   }
 
   const char *error = nullptr;
@@ -716,24 +852,33 @@ int RunDevice(int argc, const char *argv[]) {
     FailMessage(error);
     return 1;
   }
-  if (!WaitForMicAuthorization()) return interrupted ? 130 : 1;
+  if (ui) {
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
+      FailMessage("UI device mode requires existing microphone authorization; no permission was requested");
+      return 1;
+    }
+  } else if (!WaitForMicAuthorization()) {
+    return interrupted ? 130 : 1;
+  }
   if (!probe_route::SelectDefaults(target, error) || !StandardMicMode()) {
     FailMessage(error ?: "confirm Standard Mic Mode in Control Center");
     return 1;
   }
 
-  auto pcm = std::make_shared<DevicePcm>(resident);
-  std::puts("15 秒试验即将开始。看到提示再讲话，Ctrl-C 取消。");
+  auto pcm = std::make_shared<DevicePcm>(resident, owner);
+  if (pcm->Cancelled()) return 130;
+  if (!ui) std::puts("15 秒试验即将开始。看到提示再讲话，Ctrl-C 取消。");
   if (!RunHardware(target, pcm) || !FinishEvidence(*pcm)) {
     if (const char *fault = pcm->fault) FailMessage(fault);
-    return interrupted ? 130 : 1;
+    return pcm->Cancelled() ? 130 : 1;
   }
-  if (interrupted) return 130;
+  if (pcm->Cancelled()) return 130;
   if (!probe_wave::WriteCapture(argv[4], pcm->capture.data(), pcm->captured, pcm->captureRate, error)) {
     FailMessage(error);
     return 1;
   }
-  std::puts("试验结束。本机录音已保存，可回听。");
+  if (ui) std::puts("device_result=completed");
+  else std::puts("试验结束。本机录音已保存，可回听。");
   return 0;
 }
 }  // namespace

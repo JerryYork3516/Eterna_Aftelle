@@ -9,14 +9,34 @@ fi
 
 usage() {
   echo 'Usage: run.sh [--offline | --device-self-test | --device --authorize-device --standard-mic-mode RESIDENT.wav RECORDING.wav]' >&2
+  echo '       LIVEKIT_WEBRTC_ARCHIVE=LOCAL.zip run.sh --prepare-ui ABS_PRIVATE_EMPTY_DIR' >&2
 }
 
+private_empty_dir() (
+  [[ -d "$1" && "$(stat -f '%u:%Lp' "$1")" == "$EUID:700" ]] || return 1
+  shopt -s dotglob nullglob
+  local entries=("$1"/*)
+  [[ "${#entries[@]}" == 0 ]]
+)
+
 mode="${1:---offline}"
+ui_dir=
 case "$mode" in
   --offline|--device-self-test) [[ "$#" -le 1 ]] || { usage; exit 64; } ;;
   --device)
     [[ "$#" == 5 && "$2" == --authorize-device && "$3" == --standard-mic-mode ]] ||
       { usage; exit 64; }
+    ;;
+  --prepare-ui)
+    [[ "$#" == 2 && "$2" == /* ]] || { usage; exit 64; }
+    if ! ui_dir="$(cd -- "$2" && pwd -P)" || ! private_empty_dir "$ui_dir"; then
+      echo 'UI output must be an existing empty directory owned by the current user with mode 0700.' >&2
+      exit 64
+    fi
+    if [[ ! -f "${LIVEKIT_WEBRTC_ARCHIVE:-}" ]]; then
+      echo 'UI preparation requires a local LIVEKIT_WEBRTC_ARCHIVE ZIP.' >&2
+      exit 64
+    fi
     ;;
   *) usage; exit 64 ;;
 esac
@@ -47,6 +67,8 @@ printf 'package=%s archive_sha256=%s framework_sha256=%s\n' \
 
 sources=("$probe_dir/ProbeSupport.mm")
 link_flags=(-framework LiveKitWebRTC -framework AVFoundation -framework Foundation)
+rpath="$framework_dir"
+if [[ "$mode" == --prepare-ui ]]; then rpath='@executable_path'; fi
 if [[ "$mode" == --offline ]]; then
   sources+=("$probe_dir/Probe.mm")
 else
@@ -56,8 +78,23 @@ else
 fi
 
 xcrun --sdk macosx clang++ -std=c++17 -mmacosx-version-min=13.0 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fobjc-arc \
-  -F "$framework_dir" -Wl,-rpath,"$framework_dir" "${link_flags[@]}" "${sources[@]}" -o "$scratch/probe"
+  -F "$framework_dir" -Wl,-rpath,"$rpath" "${link_flags[@]}" "${sources[@]}" -o "$scratch/probe"
 
+if [[ "$mode" == --prepare-ui ]]; then
+  if ! private_empty_dir "$ui_dir"; then
+    echo 'UI output directory changed during preparation.' >&2
+    exit 64
+  fi
+  mv -n "$framework_dir/LiveKitWebRTC.framework" "$ui_dir/"
+  mv -n "$scratch/probe" "$ui_dir/"
+  if [[ -e "$framework_dir/LiveKitWebRTC.framework" || -e "$scratch/probe" ]]; then
+    echo 'UI output appeared during preparation. Existing files were preserved.' >&2
+    exit 1
+  fi
+  printf 'ui_helper=%s\nui_framework_image=%s\n' \
+    "$ui_dir/probe" "$ui_dir/LiveKitWebRTC.framework/LiveKitWebRTC"
+  exit
+fi
 if [[ "$mode" != --offline ]]; then
   "$scratch/probe" "$library" "$@"
   exit
