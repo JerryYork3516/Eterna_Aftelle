@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chrome 全双工音频台架</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Stage 7.5.11</p>
+      <h1>Chrome 全双工音频台架</h1>
+      <p>本地 WebRTC · Chrome 原生音频处理 · PCM 仅本机导出</p>
+    </header>
+    <section aria-labelledby="setup-title">
+      <h2 id="setup-title">实验配置</h2>
+      <fieldset id="setup">
+        <div class="grid">
+          <label>麦克风 <select id="mic"><option value="">系统默认</option></select></label>
+          <label>扬声器 <select id="speaker"><option value="">系统默认</option></select></label>
+          <label>处理方式 <select id="mode">
+            <option value="A">A · 原始采集对照</option>
+            <option value="B">B · 仅回声消除</option>
+            <option value="C" selected>C · AEC + NS + AGC</option>
+          </select></label>
+          <label>居民 WAV <input id="resident" type="file" accept=".wav,audio/wav"></label>
+          <label>录证上限（秒） <input id="seconds" type="number" min="1" max="60" value="15"></label>
+          <label>播放时机 <select id="timing">
+            <option value="manual">手动播放</option>
+            <option value="auto">采集就绪后播放</option>
+          </select></label>
+        </div>
+        <button id="devices" type="button">刷新设备</button>
+        <label class="consent"><input id="consent" type="checkbox"> 我已获本次实机授权，允许启动采放并在本机保留本次录证。</label>
+      </fieldset>
+      <p id="fixture">尚未选择 WAV。可用空场景录制真人独讲。</p>
+      <div class="actions">
+        <button id="start" type="button" disabled>开始录证</button>
+        <button id="play" type="button" disabled>播放居民</button>
+        <button id="stop" type="button" disabled>停止并保留</button>
+        <button id="cancel" type="button" disabled>取消并丢弃</button>
+      </div>
+      <p id="status" role="status">待机</p>
+      <audio id="remote"></audio>
+    </section>
+    <section aria-labelledby="capture-title">
+      <h2 id="capture-title">音频与传输</h2>
+      <div class="levels">
+        <label>麦克风处理后 <meter id="capture-level" min="0" max="1" value="0"></meter></label>
+        <label>居民接收轨 <meter id="render-level" min="0" max="1" value="0"></meter></label>
+      </div>
+      <div class="grid">
+        <div><h3>麦克风实际设置</h3><pre id="settings">—</pre></div>
+        <div><h3>双向 RTP 与 AEC 统计</h3><pre id="stats">—</pre></div>
+      </div>
+      <h3>本机导出</h3>
+      <p id="exports">停止录证并完成排空后可保存。</p>
+    </section>
+  </main>
+</body>
+</html>
