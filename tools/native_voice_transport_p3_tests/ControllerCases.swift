@@ -38,10 +38,40 @@
             try await testV3PlaybackTail(fixture: data)
             try await auditDecisionClaim(fixture: data)
             try await testV3ClearTimingFailures()
+            testAcceptanceDiagnosticBounds()
             print("v3_controller_checks=\(checks) PASS")
             #endif
             print("apple_vp_qwen38_controller_checks=\(checks) PASS")
             print("apple_vp_qwen38_device_access=ZERO")
+        }
+        #endif
+
+        #if NATIVE_VOICE_V3_AUDIT && APPLE_VP_QWEN38_LAB
+        static func testAcceptanceDiagnosticBounds() {
+            let buffer = NativeSpeechDiagnosticBuffer(capacity: 1)
+            let first = UUID()
+            let session = RealtimeBrainSessionIdentity(
+                residentID: "fake", runtimeSessionID: "fake", brainLeaseID: UUID(), routeEpoch: 1, generation: 1
+            )
+            buffer.beginNativeVoiceAcceptance(attempt: first)
+            for _ in 0..<3_000 {
+                buffer.recordNativeVoiceAcceptance(.init("old_rejected", session: session, token: 2, outcome: "synthetic"))
+            }
+            let repeated = buffer.nativeVoiceAcceptanceReadback()
+            expect(repeated?.events.count == 1 && repeated?.events.first?.occurrences == 3_000 && repeated?.dropped == 0,
+                   "repeated stale callbacks retain a bounded count")
+            for _ in 0..<2_048 {
+                buffer.recordNativeVoiceAcceptance(.init("distinct_event", session: session))
+            }
+            let full = buffer.nativeVoiceAcceptanceReadback()
+            expect(full?.events.count == 2_048 && full?.dropped == 1 && full?.attempt == first,
+                   "overflow is counted without replacing earlier acceptance events")
+            _ = buffer.drain()
+            expect(buffer.nativeVoiceAcceptanceReadback()?.events.count == 2_048, "regular diagnostics cannot drain acceptance")
+            buffer.beginNativeVoiceAcceptance(attempt: UUID())
+            expect(buffer.nativeVoiceAcceptanceReadback()?.events.isEmpty == true
+                && buffer.nativeVoiceAcceptanceReadback()?.dropped == 0, "new attempt starts a clean acceptance scope")
+            print("t35_acceptance_capacity=PASS")
         }
         #endif
 
@@ -199,9 +229,11 @@
             omitListeningBoundary: Bool = false
         ) async throws {
             let hardware = FakeVoiceHardware()
+            let diagnostics = NativeSpeechDiagnosticBuffer()
             #if APPLE_VP_QWEN38_LAB
             let adapter = MacSpeechNativeRealtimeSession(
-                qwen38Lab: qwen38ModelVAD && !omitListeningBoundary, makeTransport: { hardware.makeTransport() }
+                qwen38Lab: qwen38ModelVAD && !omitListeningBoundary, diagnostics: diagnostics,
+                makeTransport: { hardware.makeTransport() }
             )
             #else
             let adapter = MacSpeechNativeRealtimeSession(makeTransport: { hardware.makeTransport() })
@@ -213,7 +245,11 @@
                 executionEngine: ExecutionEngine(providerRouter: router), providerRouter: router, sessionStore: SessionStore()
             )
             #if APPLE_VP_QWEN38_LAB
-            if qwen38ModelVAD { runtime.enableAppleVPQwen38LabModelVAD() }
+            if qwen38ModelVAD {
+                runtime.enableAppleVPQwen38LabModelVAD()
+                diagnostics.beginNativeVoiceAcceptance(attempt: UUID())
+                runtime.attachNativeSpeechDiagnosticBuffer(diagnostics)
+            }
             #endif
             let legacyCapture = R81AudioCapture(acousticEchoHost: MacSpeechAcousticEchoHost(mode: .appleVoiceProcessing))
             let legacyPlayer = FakeMacSpeechAudioOutputPlayer()
@@ -225,6 +261,7 @@
                 speechAudioOutputHost: MacSpeechAudioOutputHost(
                     player: legacyPlayer, deviceMonitor: FakeMacSpeechOutputDeviceMonitor()
                 ),
+                nativeSpeechDiagnosticBuffer: diagnostics,
                 realtimeAudioBackend: .appleNativeCandidate(adapter)
             )
             controller.debugImportResident(from: fixture)
@@ -439,6 +476,30 @@
                 return closeCount == 1 && controller.realtimeFullDuplexSpeechStatus.phase == .failed
             }
             expect(engine.read().stops == 1, "permission revoke retires the engine")
+            #if NATIVE_VOICE_V3_AUDIT
+            if qwen38ModelVAD {
+                let diagnosticFile = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + ".json")
+                defer { try? FileManager.default.removeItem(at: diagnosticFile) }
+                let native = try await adapter.nativeVoiceDiagnosticData()
+                try controller.writeRealtimeSpeechDiagnostics(to: diagnosticFile, nativeVoiceData: native)
+                let exported = try JSONSerialization.jsonObject(with: Data(contentsOf: diagnosticFile)) as? [String: Any]
+                let acceptance = exported?["acceptance"] as? [String: Any]
+                let events = acceptance?["events"] as? [[String: Any]] ?? []
+                let confirmed = events.first { $0["kind"] as? String == "confirmed" }
+                let rebound = events.first { $0["kind"] as? String == "rebound" }
+                expect(acceptance?["dropped"] as? Int == 0
+                    && confirmed?["decision"] as? String != nil
+                    && rebound?["decision"] as? String == confirmed?["decision"] as? String,
+                       "export binds Runtime confirmation and Controller rebound")
+                let kinds = events.compactMap { $0["kind"] as? String }
+                expect(kinds.filter { $0 == "response_authorized" }.count == 2
+                    && kinds.contains("adopted_trigger") && kinds.contains("capture_fenced")
+                    && kinds.contains("source_handoff") && kinds.contains("old_rejected"),
+                       "new playback, rejected old PCM and capture fence are present in the same export")
+                print("t35_candidate_export=PASS")
+            }
+            #endif
             if verifyCloseout {
                 try await verifyNativeVoiceSealed(adapter, controller: controller, generation: session.generation + 1)
             }

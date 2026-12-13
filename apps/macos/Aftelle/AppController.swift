@@ -1467,6 +1467,7 @@ final class AppController: ObservableObject {
                 arguments: arguments, deviceBuildAuthorized: AppleNativeVoiceDebugAdmission.deviceBuildAuthorized
             )
             nativeVoiceDebugAdmission = admission
+            let speechDiagnosticBuffer = NativeSpeechDiagnosticBuffer()
             isNativeVoiceAcousticLabMode = admission == .admitted
                 && AppleNativeVoiceAcousticLabLaunch.isRequested(arguments)
             #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
@@ -1482,9 +1483,9 @@ final class AppController: ObservableObject {
                 realtimeAudioBackend = admission.backend {
                     #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
                         if jointLab {
-                            return MacSpeechNativeRealtimeSession(qwen38Lab: true, makeTransport: {
+                            return MacSpeechNativeRealtimeSession(qwen38Lab: true, diagnostics: speechDiagnosticBuffer, makeTransport: {
                                 .directVPIO(
-                                    limits: .init(sameFrameDiagnostics: true), cleanup: .init(), splitPlayback: true
+                                    limits: .init(), cleanup: .init(), splitPlayback: true
                                 )
                             })
                         }
@@ -1520,7 +1521,6 @@ final class AppController: ObservableObject {
             )
         )
         #if DEBUG
-            let speechDiagnosticBuffer = NativeSpeechDiagnosticBuffer()
             nativeSpeechDiagnosticBuffer = speechDiagnosticBuffer
             realtimeSpeechDiagnosticAudioEngine = speechAudioEngine
             #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
@@ -2675,7 +2675,7 @@ final class AppController: ObservableObject {
         if let nativeVoiceData {
             guard realtimeAudioBackend.candidate != nil else { throw CocoaError(.featureUnsupported) }
             let build = Self.runningBuildBinary()
-            let evidence: [String: Any] = [
+            var evidence: [String: Any] = [
                 "schemaVersion": 1,
                 "backend": "apple_native_voice_transport",
                 "exportedAt": ISO8601DateFormatter().string(from: exportedAt),
@@ -2683,6 +2683,11 @@ final class AppController: ObservableObject {
                 "buildBinarySHA256": build.sha256,
                 "facts": try JSONSerialization.jsonObject(with: nativeVoiceData)
             ]
+            #if APPLE_VP_QWEN38_LAB
+                if let acceptance = nativeSpeechDiagnosticBuffer.nativeVoiceAcceptanceReadback() {
+                    evidence["acceptance"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(acceptance))
+                }
+            #endif
             try JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys])
                 .write(to: url, options: .atomic)
             return
@@ -4202,6 +4207,7 @@ final class AppController: ObservableObject {
         realtimeBrainSessionConfiguration = ProductionQwenRealtimeBrainConfiguration.value
         #if DEBUG && APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
             if isAppleVPQwen38Lab {
+                nativeSpeechDiagnosticBuffer.beginNativeVoiceAcceptance(attempt: attemptID)
                 realtimeBrainSessionConfiguration = AppleNativeVoiceAcousticLabLaunch.qwen38Configuration
             }
         #endif
@@ -4412,6 +4418,11 @@ final class AppController: ObservableObject {
             lastErrorCode: nil
         )
         #if DEBUG
+        #if APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                .init("listening", session: binding.session)
+            )
+        #endif
         recordRealtimeSpeechDiagnostic(
             source: .lifecycle,
             category: "realtime_brain_route_listening",
@@ -5149,10 +5160,22 @@ final class AppController: ObservableObject {
               ),
               realtimeBrainGenerationTransitionID == nil,
               event.generation == realtimeBrainPlaybackGeneration else {
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                    .init("old_rejected", session: session, token: event.generation, outcome: "host_callback")
+                )
+            #endif
             return
         }
         switch event.kind {
         case .playbackStarted:
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                if let target = realtimeBrainPlaybackEventIdentity {
+                    nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                        .init("source_started", session: session, event: target, token: event.generation)
+                    )
+                }
+            #endif
             updateRealtimeFullDuplexSpeechStatus(
                 .speaking,
                 generation: realtimeBrainInputBinding?.session.generation,
@@ -5167,6 +5190,13 @@ final class AppController: ObservableObject {
             )
         case .playbackCompleted:
             guard event.isSourceHandoff == (realtimeAudioBackend.candidate != nil) else { return }
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                if let target = realtimeBrainPlaybackEventIdentity, event.isSourceHandoff {
+                    nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                        .init("source_handoff", session: session, event: target, token: event.generation)
+                    )
+                }
+            #endif
             // Source handoff releases the response presentation slot. Physical completion is unobserved.
             if let completedIdentity = realtimeBrainPlaybackEventIdentity {
                 orchestrationKernel
@@ -5441,6 +5471,11 @@ final class AppController: ObservableObject {
             )
             return
         }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                .init("rebound", session: nextIdentity, decision: decision.decisionID)
+            )
+        #endif
         realtimeBrainGenerationTransitionID = nil
         realtimeBrainGenerationTransitionTask = nil
         resetRealtimeBrainMissingSpeechStopPresentation()
@@ -5563,6 +5598,13 @@ final class AppController: ObservableObject {
         runtimeState = closeError == nil ? .idle : .cancelled
         refreshResidentVisualIntent()
         #if DEBUG
+        #if APPLE_VP_QWEN38_LAB
+            if let closeIdentity {
+                nativeSpeechDiagnosticBuffer.recordNativeVoiceAcceptance(
+                    .init("route_end", session: closeIdentity, outcome: finalErrorCode == nil ? "closed" : "failed")
+                )
+            }
+        #endif
         recordRealtimeSpeechDiagnostic(
             source: .lifecycle,
             category: finalErrorCode == nil

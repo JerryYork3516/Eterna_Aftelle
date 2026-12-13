@@ -4855,6 +4855,12 @@ public final class RuntimeCore {
             logicalTurnID: logicalTurnID ?? turnID
         )
         realtimePendingAnswer = pending
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                .init("response_authorized", session: command.identity.session, event: command.identity,
+                      value: command.sourceEventSequence)
+            )
+        #endif
         command.attempt.setSubmissionDeadline(pending.deadline)
         let (notices, notice) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
         command.attempt.onWaiting { notice.yield(true) }
@@ -4953,6 +4959,12 @@ public final class RuntimeCore {
             pending.command.attempt.invalidate()
             realtimePendingAnswer = nil
             recordRealtimePendingAnswer(pending, reason: accepted ? "submitted" : "identity_invalidated")
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("response_submission", session: command.identity.session, event: command.identity,
+                          outcome: accepted ? "accepted" : "invalidated")
+                )
+            #endif
             return accepted
         }
         if realtimePendingAnswer?.id == pending.id {
@@ -6000,6 +6012,9 @@ public final class RuntimeCore {
                 identity: identity,
                 lease: brainLease
             )
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                recordNativeVoiceAcceptanceDisposition(event, result)
+            #endif
             recordRealtimeTranscriptFinalDiagnostic(
                 event,
                 category: "runtime_user_transcript_final_disposition",
@@ -6069,6 +6084,9 @@ public final class RuntimeCore {
             let result: RealtimeBrainEventDisposition =
                 realtimeBrainSessionGate.isClosed(identity)
                 ? .rejectedClosed : .rejectedStale
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                recordNativeVoiceAcceptanceDisposition(event, result)
+            #endif
             recordRealtimeTranscriptFinalDiagnostic(
                 event,
                 category: "runtime_user_transcript_final_disposition",
@@ -6086,6 +6104,9 @@ public final class RuntimeCore {
             identity: identity,
             lease: brainLease
         )
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            recordNativeVoiceAcceptanceDisposition(event, result)
+        #endif
         recordRealtimeTranscriptFinalDiagnostic(
             event,
             category: "runtime_user_transcript_final_disposition",
@@ -6115,6 +6136,45 @@ public final class RuntimeCore {
             )
         )
     }
+
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+    @MainActor
+    private func recordNativeVoiceAcceptanceDisposition(
+        _ event: RealtimeResidentBrainEvent, _ disposition: RealtimeBrainEventDisposition
+    ) {
+        let kind: String
+        switch event.kind {
+        case .userSpeechStarted: kind = "speech_started"
+        case .userSpeechStopped: kind = "speech_stopped"
+        case .userTranscriptFinal: kind = "user_turn"
+        case .residentAudioDelta: kind = "audio"
+        case .residentSpeakingStopped: kind = "eos"
+        case .residentTextFinal, .residentTextDelta: kind = "text"
+        case .residentSemanticFinal: kind = "semantic"
+        case .toolCall: kind = "tool"
+        case .interruptionProposed: kind = "proposal"
+        default: return
+        }
+        let reported: String
+        let outcome: String?
+        switch disposition {
+        case .accepted:
+            guard ["speech_started", "speech_stopped", "user_turn"].contains(kind) else { return }
+            reported = kind
+            outcome = nil
+        case .rejectedStale, .rejectedClosed, .rejectedDuplicate:
+            reported = "old_rejected"
+            outcome = "runtime_" + kind + "_" + Self.realtimeBrainEventDispositionName(disposition)
+        default:
+            reported = "event_not_accepted"
+            outcome = kind + "_" + Self.realtimeBrainEventDispositionName(disposition)
+        }
+        nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+            .init(reported, session: event.identity.session, event: event.identity, outcome: outcome,
+                  value: event.sequence)
+        )
+    }
+    #endif
 
     private static func realtimeBrainEventDispositionName(
         _ disposition: RealtimeBrainEventDisposition
@@ -6584,6 +6644,27 @@ public final class RuntimeCore {
         guard let key = Self.realtimeInterruptionTriggerKey(for: event) else {
             return
         }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            if case .success(.confirmed(let confirmed)) = decision {
+                let target = RealtimeBrainEventIdentity(
+                    session: confirmed.interruptedIdentity, turnID: confirmed.turnID,
+                    responseID: confirmed.responseID, contextRevision: event.identity.contextRevision
+                )
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("confirmed", session: target.session, event: target, decision: confirmed.decisionID,
+                          at: confirmed.confirmedAtNanoseconds ?? 0)
+                )
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("adopted_trigger", session: event.identity.session, event: event.identity,
+                          decision: confirmed.decisionID, outcome: event.identity.responseID == nil ? "speech_started" : "proposal",
+                          value: event.sequence, at: event.ingressTimestampNanoseconds ?? DispatchTime.now().uptimeNanoseconds)
+                )
+            } else {
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("trigger_unconfirmed", session: event.identity.session, event: event.identity, value: event.sequence)
+                )
+            }
+        #endif
         if realtimeInterruptionTriggerDecisions[key] != nil {
             realtimeInterruptionTriggerDecisionOrder.removeAll { $0 == key }
         }
@@ -6656,9 +6737,20 @@ public final class RuntimeCore {
             lease: lease,
             session: session
         ) else {
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("history_not_committed", session: identity, event: event.identity)
+                )
+            #endif
             return
         }
 
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                .init("history_committed", session: identity, event: event.identity)
+            )
+            let relationshipRevision = realtimeSpeechContextSourceRevision
+        #endif
         let relationshipControl = relationshipUserControl(
             for: userInput.transcript
         )
@@ -6677,6 +6769,13 @@ public final class RuntimeCore {
                 }
             )
         }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                .init("relationship_result", session: identity, event: event.identity,
+                      value: realtimeSpeechContextSourceRevision &- relationshipRevision)
+            )
+            let memoryRevision = realtimeSpeechContextSourceRevision
+        #endif
         let memoryControl = narrativeMemoryUserControl(
             for: userInput.transcript
         )
@@ -6703,6 +6802,12 @@ public final class RuntimeCore {
             session: session,
             userControl: memoryControl
         )
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                .init("memory_result", session: identity, event: event.identity,
+                      value: realtimeSpeechContextSourceRevision &- memoryRevision)
+            )
+        #endif
         lastRealtimeGrowthObservationDecisions =
             output.growthObservationCandidates.map {
                 RuntimeRealtimeGrowthObservationDecision(
@@ -11110,6 +11215,12 @@ public final class RuntimeCore {
         case .realtimeResidentBrain(let eventIdentity):
             route = "realtime_resident_brain"
             generation = eventIdentity.session.generation
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                nativeSpeechDiagnosticBuffer?.recordNativeVoiceAcceptance(
+                    .init("tool_audit", session: eventIdentity.session, event: eventIdentity,
+                          outcome: category + "/" + disposition)
+                )
+            #endif
         }
         runtimeToolAuditRecords.append(RuntimeToolAuditRecord(
             route: route,

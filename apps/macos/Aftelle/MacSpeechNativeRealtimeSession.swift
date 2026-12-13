@@ -43,10 +43,13 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
 
     #if DEBUG && APPLE_VP_QWEN38_LAB
         private var usesProviderListening = false
+        private var acceptanceDiagnostics: NativeSpeechDiagnosticBuffer?
 
-        init(qwen38Lab: Bool, makeTransport: @escaping @Sendable () -> AppleNativeVoiceTransport) {
+        init(qwen38Lab: Bool, diagnostics: NativeSpeechDiagnosticBuffer? = nil,
+             makeTransport: @escaping @Sendable () -> AppleNativeVoiceTransport) {
             self.makeTransport = makeTransport
             usesProviderListening = qwen38Lab
+            acceptanceDiagnostics = diagnostics
         }
 
         // Carry route and playback facts only. The provider supplies the speech interval.
@@ -169,8 +172,17 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
         guard transport === graph, session == previous else { throw NativeVoiceTransportError.staleIdentity }
         identity = successor
         session = next
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            let priorDiscarded = facts.captureQueue.transitionDiscardedPackets
+        #endif
         facts.discardCapture(forTransition: true)
         facts.invalidatePlayback()
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+            acceptanceDiagnostics?.recordNativeVoiceAcceptance(
+                .init("capture_fenced", session: next, token: successor.capture.token,
+                      value: facts.captureQueue.transitionDiscardedPackets &- priorDiscarded)
+            )
+        #endif
     }
 
     func setEventSink(_ sink: @escaping MacSpeechAudioOutputHost.EventSink) {

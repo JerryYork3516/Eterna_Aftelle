@@ -848,6 +848,9 @@ actor QwenRealtimeResidentBrainAdapter:
     private var transcriptFinalFallbackTasks:
         [String: TranscriptFinalFallback] = [:]
     private var activeResponse: ActiveResponse?
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+        private var acceptanceUplink: RealtimeBrainSessionIdentity?
+    #endif
     private var completedUserInputItemIDs: Set<String> = []
     private var completedUserInputItemOrder: [String] = []
     private var stoppedUserInputItemIDs: Set<String> = []
@@ -937,6 +940,14 @@ actor QwenRealtimeResidentBrainAdapter:
             recordTurnDetectionAcknowledgement(turnDetection)
             let token = UUID()
             connectionToken = token
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                if configuration.isAppleVPQwen38Lab {
+                    diagnosticBuffer?.recordNativeVoiceAcceptance(
+                        .init("provider_open", session: command.identity, wire: token.uuidString,
+                              outcome: turnDetection?.diagnosticDisposition)
+                    )
+                }
+            #endif
             lifecycle = .awaitingBootstrap
             startReceiver(connectionToken: token)
         } catch {
@@ -1024,6 +1035,15 @@ actor QwenRealtimeResidentBrainAdapter:
                 guard connectionToken == token else { return }
                 let hadActiveResponse = activeResponse != nil
                 try await send(codec.audioAppend(batch.bytes))
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    if configuration.isAppleVPQwen38Lab, identity == frame.identity,
+                       connectionToken == token, acceptanceUplink != frame.identity {
+                        acceptanceUplink = frame.identity
+                        diagnosticBuffer?.recordNativeVoiceAcceptance(
+                            .init("uplink_enqueued", session: frame.identity, value: frame.sequence)
+                        )
+                    }
+                #endif
                 #if DEBUG
                 if batch.isAcousticEchoProcessed {
                     diagnosticBuffer?.appendRealtimeAudioCapsuleBatch(
@@ -1335,7 +1355,13 @@ actor QwenRealtimeResidentBrainAdapter:
             if let responseID = activeResponse?.wireID {
                 locallyCancellingResponseID = responseID
                 if !reconnect { retiringWireResponseID = responseID }
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWire("cancel_requested", id: responseID)
+                #endif
                 try await send(codec.responseCancel())
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWire("cancel_enqueued", id: responseID)
+                #endif
                 if reconnect {
                     try await waitForAcknowledgement(.responseDone(responseID))
                 } else {
@@ -1400,6 +1426,14 @@ actor QwenRealtimeResidentBrainAdapter:
                 connectionToken = nextConnectionToken
             }
             lifecycle = .active
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                if configuration.isAppleVPQwen38Lab {
+                    diagnosticBuffer?.recordNativeVoiceAcceptance(
+                        .init("provider_generation", session: next, wire: connectionToken?.uuidString,
+                              outcome: reconnect ? "reconnected" : "old_generation_retired", value: current.generation)
+                    )
+                }
+            #endif
             if let nextConnectionToken {
                 startReceiver(connectionToken: nextConnectionToken)
                 enqueue(kind: .cancelled(reason))
@@ -1637,6 +1671,13 @@ actor QwenRealtimeResidentBrainAdapter:
                 deliver(acknowledgement)
             }
         case .inputSpeechStarted(let itemID, let audioStartMilliseconds):
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                if configuration.isAppleVPQwen38Lab, let identity {
+                    diagnosticBuffer?.recordNativeVoiceAcceptance(
+                        .init("provider_vad", session: identity, event: activeResponse.map(makeEventIdentity(for:)))
+                    )
+                }
+            #endif
             diagnosticBuffer?.append(
                 NativeSpeechInternalDiagnosticEvent(
                     source: .adapter,
@@ -1878,6 +1919,9 @@ actor QwenRealtimeResidentBrainAdapter:
                 sessionIdentity: turn.sessionIdentity,
                 contextRevision: turn.contextRevision
             )
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                recordAcceptanceWire("provider_response", id: responseID)
+            #endif
             deliver(authorization.acknowledgement)
         case .responseTextDelta(let responseID, let delta):
             acceptResidentText(
@@ -1912,7 +1956,12 @@ actor QwenRealtimeResidentBrainAdapter:
                   !bytes.isEmpty,
                   bytes.count.isMultiple(of: 2),
                   updateActiveResponse(responseID, { _ in }),
-                  var response = activeResponse else { return }
+                  var response = activeResponse else {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWireRejection(id: responseID, kind: "audio")
+                #endif
+                return
+            }
             if !response.isSpeaking {
                 response.isSpeaking = true
                 enqueue(
@@ -1943,7 +1992,12 @@ actor QwenRealtimeResidentBrainAdapter:
             guard lifecycle == .active,
                   updateActiveResponse(responseID, { _ in }),
                   var response = activeResponse,
-                  response.isSpeaking else { return }
+                  response.isSpeaking else {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWireRejection(id: responseID, kind: "eos")
+                #endif
+                return
+            }
             response.isSpeaking = false
             activeResponse = response
             enqueue(
@@ -1958,7 +2012,12 @@ actor QwenRealtimeResidentBrainAdapter:
         ):
             guard lifecycle == .active,
                   updateActiveResponse(responseID, { $0.hasToolCall = true }),
-                  let response = activeResponse else { return }
+                  let response = activeResponse else {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWireRejection(id: responseID, kind: "tool")
+                #endif
+                return
+            }
             let eventIdentity = makeEventIdentity(for: response)
             let runtimeCallID = RealtimeBrainToolCallID(rawValue: callID)
             if pendingToolCalls[runtimeCallID] == nil {
@@ -1979,6 +2038,9 @@ actor QwenRealtimeResidentBrainAdapter:
             let canonicalText
         ):
             if retiringWireResponseID == responseID {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceTerminal(id: responseID, status: status)
+                #endif
                 retiringWireResponseID = nil
                 retiringResponseAttempt?.providerBecameReady()
                 retiringResponseAttempt = nil
@@ -1987,6 +2049,9 @@ actor QwenRealtimeResidentBrainAdapter:
                 return
             }
             if locallyCancellingResponseID == responseID {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceTerminal(id: responseID, status: status)
+                #endif
                 finishActiveResponse(responseID)
                 deliver(.responseDone(responseID))
                 return
@@ -1996,9 +2061,15 @@ actor QwenRealtimeResidentBrainAdapter:
                   response.wireID == responseID,
                   response.sessionIdentity == identity,
                   response.contextRevision == contextRevision else {
+                #if DEBUG && APPLE_VP_QWEN38_LAB
+                    recordAcceptanceWireRejection(id: responseID, kind: "terminal")
+                #endif
                 if retiredResponseIDs.contains(responseID) { return }
                 return
             }
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                recordAcceptanceTerminal(id: responseID, status: status)
+            #endif
             if response.isSpeaking {
                 response.isSpeaking = false
                 activeResponse = response
@@ -2761,6 +2832,9 @@ actor QwenRealtimeResidentBrainAdapter:
               !retiredResponseIDs.contains(responseID),
               response.residentTextWireSource == nil
                 || response.residentTextWireSource == source else {
+            #if DEBUG && APPLE_VP_QWEN38_LAB
+                recordAcceptanceWireRejection(id: responseID, kind: "text")
+            #endif
             return
         }
         response.residentTextWireSource = source
@@ -3420,6 +3494,27 @@ actor QwenRealtimeResidentBrainAdapter:
             )
         )
     }
+
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+    private func recordAcceptanceWire(_ kind: String, id: String, outcome: String? = nil) {
+        guard configuration.isAppleVPQwen38Lab, let identity else { return }
+        let response = activeResponse.flatMap { $0.wireID == id ? makeEventIdentity(for: $0) : nil }
+        diagnosticBuffer?.recordNativeVoiceAcceptance(
+            .init(kind, session: response?.session ?? identity, event: response, wire: Self.correlationHash(id),
+                  outcome: outcome)
+        )
+    }
+
+    private func recordAcceptanceTerminal(id: String, status: String) {
+        let allowed = ["completed", "cancelled", "failed", "incomplete"]
+        recordAcceptanceWire("provider_terminal", id: id, outcome: allowed.contains(status) ? status : "other")
+    }
+
+    private func recordAcceptanceWireRejection(id: String, kind: String) {
+        guard retiredResponseIDs.contains(id) || retiringWireResponseID == id else { return }
+        recordAcceptanceWire("old_rejected", id: id, outcome: "provider_" + kind)
+    }
+    #endif
 
     private func validateTurnDetectionAcknowledgement(
         _ value: QwenRealtimeTurnDetectionEcho?,

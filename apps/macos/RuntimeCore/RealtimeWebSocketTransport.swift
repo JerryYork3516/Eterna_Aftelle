@@ -172,6 +172,51 @@ nonisolated struct NativeSpeechRealtimeAudioCapsuleSnapshot:
 }
 #endif
 
+#if DEBUG && APPLE_VP_QWEN38_LAB
+nonisolated struct NativeVoiceAcceptanceEvent: Encodable, Sendable {
+    let kind: String
+    let atNanoseconds: UInt64
+    let lease: UUID
+    let routeEpoch: UInt64
+    let generation: UInt64
+    let turn: UUID?
+    let response: UUID?
+    let decision: UUID?
+    let token: UInt64?
+    let wire: String?
+    let outcome: String?
+    let value: UInt64?
+    var occurrences: UInt64 = 1
+
+    init(
+        _ kind: String, session: RealtimeBrainSessionIdentity, event: RealtimeBrainEventIdentity? = nil,
+        decision: UUID? = nil, token: UInt64? = nil, wire: String? = nil,
+        outcome: String? = nil, value: UInt64? = nil, at: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        self.kind = kind
+        atNanoseconds = at
+        lease = session.brainLeaseID
+        routeEpoch = session.routeEpoch
+        generation = session.generation
+        turn = event?.turnID?.rawValue
+        response = event?.responseID?.rawValue
+        self.decision = decision
+        self.token = token
+        self.wire = wire
+        self.outcome = outcome
+        self.value = value
+    }
+}
+
+nonisolated struct NativeVoiceAcceptanceReadback: Encodable, Sendable {
+    let schemaVersion = 1
+    let attempt: UUID
+    let capacity: Int
+    let dropped: UInt64
+    let events: [NativeVoiceAcceptanceEvent]
+}
+#endif
+
 nonisolated final class NativeSpeechDiagnosticBuffer: @unchecked Sendable {
     private struct TransportWriteDiagnosticAccumulator {
         var writeWindowCapacity = 0
@@ -259,6 +304,62 @@ nonisolated final class NativeSpeechDiagnosticBuffer: @unchecked Sendable {
     private var nextWriteIndex = 0
     private var eventCount = 0
     private var droppedEventCount: UInt64 = 0
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+        private static let acceptanceCapacity = 2_048
+        private var acceptanceAttempt: UUID?
+        private var acceptanceEvents: [NativeVoiceAcceptanceEvent] = []
+        private var acceptanceDropped: UInt64 = 0
+        private struct RejectionKey: Hashable {
+            let lease: UUID
+            let generation: UInt64
+            let response: UUID?
+            let token: UInt64?
+            let wire: String?
+            let outcome: String?
+        }
+        private var acceptanceRejections: [RejectionKey: Int] = [:]
+
+        func beginNativeVoiceAcceptance(attempt: UUID) {
+            lock.withLock {
+                acceptanceAttempt = attempt
+                acceptanceEvents.removeAll(keepingCapacity: true)
+                acceptanceEvents.reserveCapacity(Self.acceptanceCapacity)
+                acceptanceDropped = 0
+                acceptanceRejections.removeAll(keepingCapacity: true)
+            }
+        }
+
+        func recordNativeVoiceAcceptance(_ event: NativeVoiceAcceptanceEvent) {
+            lock.withLock {
+                guard acceptanceAttempt != nil else { return }
+                if event.kind == "old_rejected" {
+                    let key = RejectionKey(lease: event.lease, generation: event.generation,
+                                           response: event.response, token: event.token, wire: event.wire,
+                                           outcome: event.outcome)
+                    if let index = acceptanceRejections[key] {
+                        acceptanceEvents[index].occurrences &+= 1
+                        return
+                    }
+                    if acceptanceEvents.count < Self.acceptanceCapacity {
+                        acceptanceRejections[key] = acceptanceEvents.count
+                    }
+                }
+                if acceptanceEvents.count == Self.acceptanceCapacity {
+                    acceptanceDropped &+= 1
+                    return
+                }
+                acceptanceEvents.append(event)
+            }
+        }
+
+        func nativeVoiceAcceptanceReadback() -> NativeVoiceAcceptanceReadback? {
+            lock.withLock {
+                guard let acceptanceAttempt else { return nil }
+                return .init(attempt: acceptanceAttempt, capacity: Self.acceptanceCapacity,
+                             dropped: acceptanceDropped, events: acceptanceEvents)
+            }
+        }
+    #endif
     private var transportWriteDiagnostics: [
         NativeSpeechDiagnosticRouteKind:
             TransportWriteDiagnosticAccumulator

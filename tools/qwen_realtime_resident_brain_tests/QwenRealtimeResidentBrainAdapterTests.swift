@@ -1763,6 +1763,9 @@ private struct QwenRealtimeResidentBrainAdapterTests {
     private static func testInterruptionAndGeneration(reassociateItem: Bool = false, withProvisionalPreview: Bool = true, missingCancellationCompletion: Bool = false, unsolicitedDuringDrain: Bool = false, drainTimeout: Bool = false, doneBeforeCatch: Bool = false, configuration: QwenRealtimeResidentBrainConfiguration? = nil) async throws {
         cases += 1
         let diagnostics = NativeSpeechDiagnosticBuffer()
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration != nil { diagnostics.beginNativeVoiceAcceptance(attempt: UUID()) }
+        #endif
         let stack = try makeStack(diagnosticBuffer: diagnostics, configuration: configuration)
         let identity = sessionIdentity(generation: 3)
         try await openAndBootstrap(stack, identity: identity)
@@ -2212,6 +2215,24 @@ private struct QwenRealtimeResidentBrainAdapterTests {
         let currentSpeech = try await stack.adapter.receiveEvent(
             session: nextIdentity
         )
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration != nil {
+            let evidence = diagnostics.nativeVoiceAcceptanceReadback()
+            let traces = evidence?.events ?? []
+            let opened = traces.first { $0.kind == "provider_open" }
+            let transitioned = traces.first { $0.kind == "provider_generation" }
+            let cancelled = traces.filter { $0.kind == "cancel_enqueued" }
+            expect(evidence?.dropped == 0 && cancelled.count == 1
+                && opened?.wire != nil && opened?.wire == transitioned?.wire
+                && transitioned?.generation == nextIdentity.generation,
+                   "provider record binds exactly one cancel to same-connection recovery")
+            expect(traces.contains { $0.kind == "provider_terminal" && $0.wire == cancelled.first?.wire }
+                && traces.contains { $0.kind == "old_rejected" && $0.outcome == "provider_audio" }
+                && traces.contains { $0.kind == "uplink_enqueued" && $0.generation == nextIdentity.generation },
+                   "provider keeps old-wire terminal, stale audio and rebound input evidence")
+            print("t35_provider_evidence=PASS")
+        }
+        #endif
         expect(
             currentSpeech.kind == .userSpeechStarted
                 && currentSpeech.sequence == UInt64(reboundEvents.count + 3),
