@@ -99,8 +99,14 @@ actor R3FakeRealtimeWebSocketTransport: RealtimeWebSocketTransport {
                 failsNextResponseCancel = false
                 enqueueText(#"{"type":"error","error":{"code":"cancel_failed"}}"#)
             } else if let activeResponseID {
+                #if APPLE_VP_QWEN38_LAB
+                let status = connectedEndpoints.last?.query == "model=qwen3.8-omni-flash-realtime"
+                    ? "cancelled" : "incomplete"
+                #else
+                let status = "incomplete"
+                #endif
                 let event =
-                    #"{"type":"response.done","response":{"id":"\#(activeResponseID)","status":"incomplete","output":[]}}"#
+                    #"{"type":"response.done","response":{"id":"\#(activeResponseID)","status":"\#(status)","output":[]}}"#
                 if holdsResponseCancellation {
                     heldResponseCancellationFrames.append(event)
                 } else {
@@ -271,6 +277,11 @@ actor R3FakeRealtimeWebSocketTransport: RealtimeWebSocketTransport {
         }
         switch turnDetectionAcknowledgementMode {
         case .valid:
+            #if APPLE_VP_QWEN38_LAB
+            if connectedEndpoints.last?.query == "model=qwen3.8-omni-flash-realtime" {
+                return #"{"type":"session.updated","session":{"voice":"longanlingxin","turn_detection":{"type":"semantic_vad_ec","threshold":0.2,"silence_duration_ms":800,"create_response":false,"interrupt_response":false}}}"#
+            }
+            #endif
             return #"{"type":"session.updated","session":{"id":"session-r3","turn_detection":{"type":"semantic_vad","threshold":0.2,"silence_duration_ms":800,"create_response":false,"interrupt_response":false}}}"#
         case .unsafe:
             return #"{"type":"session.updated","session":{"id":"session-r3","turn_detection":{"type":"server_vad","threshold":0.5,"silence_duration_ms":800,"create_response":true,"interrupt_response":true}}}"#

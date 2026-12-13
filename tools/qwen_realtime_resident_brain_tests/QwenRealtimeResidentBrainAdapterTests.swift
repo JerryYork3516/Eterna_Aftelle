@@ -157,6 +157,24 @@ private struct QwenRealtimeResidentBrainAdapterTests {
     }
 
     static func main() async throws {
+        #if APPLE_VP_QWEN38_LAB
+        if CommandLine.arguments.dropFirst().elementsEqual(["--qwen38-lab"]) {
+            let model = QwenRealtimeResidentBrainConfiguration.appleVPLabModelID
+            let configuration = QwenRealtimeResidentBrainConfiguration(
+                endpoint: URL(string: "wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=\(model)")!,
+                modelID: model, keyRef: "keychain://test/qwen",
+                defaultProviderVoiceID: QwenRealtimeResidentBrainConfiguration.appleVPLabSystemVoice
+            )
+            try await testInterruptionAndGeneration(configuration: configuration)
+            let rejected = try makeStack(configuration: configuration)
+            await rejected.transport.useUnsafeTurnDetectionAcknowledgement()
+            await expectRealtimeError(.invalidEvent) {
+                try await rejected.adapter.openSession(.init(identity: sessionIdentity(generation: 1)))
+            }
+            print("qwen38_lab_wire_checks=\(checks) PASS")
+            return
+        }
+        #endif
         guard CommandLine.arguments.count == 2 else {
             fatalError("fixture path required")
         }
@@ -1742,10 +1760,10 @@ private struct QwenRealtimeResidentBrainAdapterTests {
         )
     }
 
-    private static func testInterruptionAndGeneration(reassociateItem: Bool = false, withProvisionalPreview: Bool = true, missingCancellationCompletion: Bool = false, unsolicitedDuringDrain: Bool = false, drainTimeout: Bool = false, doneBeforeCatch: Bool = false) async throws {
+    private static func testInterruptionAndGeneration(reassociateItem: Bool = false, withProvisionalPreview: Bool = true, missingCancellationCompletion: Bool = false, unsolicitedDuringDrain: Bool = false, drainTimeout: Bool = false, doneBeforeCatch: Bool = false, configuration: QwenRealtimeResidentBrainConfiguration? = nil) async throws {
         cases += 1
         let diagnostics = NativeSpeechDiagnosticBuffer()
-        let stack = try makeStack(diagnosticBuffer: diagnostics)
+        let stack = try makeStack(diagnosticBuffer: diagnostics, configuration: configuration)
         let identity = sessionIdentity(generation: 3)
         try await openAndBootstrap(stack, identity: identity)
 
@@ -1795,10 +1813,11 @@ private struct QwenRealtimeResidentBrainAdapterTests {
             "five overlap frames form exactly one 100 ms Provider batch"
         )
         let batchDiagnostics = diagnostics.drain().events
+        let requestedVADType = configuration == nil ? "semantic_vad" : "semantic_vad_ec"
         expect(
             batchDiagnostics.contains {
                 $0.category == "qwen_turn_detection_requested"
-                    && $0.disposition?.contains("type=semantic_vad") == true
+                    && $0.disposition?.contains("type=\(requestedVADType);") == true
                     && $0.disposition?.contains("interrupt_response=false")
                         == true
             },
@@ -1807,7 +1826,7 @@ private struct QwenRealtimeResidentBrainAdapterTests {
         expect(
             batchDiagnostics.contains {
                 $0.category == "qwen_turn_detection_acknowledged"
-                    && $0.disposition?.contains("type=semantic_vad") == true
+                    && $0.disposition?.contains("type=\(requestedVADType);") == true
                     && $0.disposition?.contains("silence_ms=800") == true
             },
             "diagnostics expose the Provider-acknowledged VAD policy"
@@ -5667,7 +5686,8 @@ private struct QwenRealtimeResidentBrainAdapterTests {
     }
 
     private static func makeStack(
-        diagnosticBuffer: NativeSpeechDiagnosticBuffer? = nil
+        diagnosticBuffer: NativeSpeechDiagnosticBuffer? = nil,
+        configuration: QwenRealtimeResidentBrainConfiguration? = nil
     ) throws -> (
         adapter: QwenRealtimeResidentBrainAdapter,
         transport: R3FakeRealtimeWebSocketTransport
@@ -5677,7 +5697,7 @@ private struct QwenRealtimeResidentBrainAdapterTests {
             QwenRealtimeResidentBrainAdapter(
                 credentialReader: try credentialReader(),
                 transport: transport,
-                configuration: QwenRealtimeResidentBrainConfiguration(
+                configuration: configuration ?? QwenRealtimeResidentBrainConfiguration(
                     endpoint: URL(
                         string: "wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.5-omni-plus-realtime"
                     )!,

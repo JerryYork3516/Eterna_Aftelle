@@ -39,6 +39,45 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
         self.makeTransport = makeTransport
     }
 
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+        private var usesProviderListening = false
+
+        init(qwen38Lab: Bool, makeTransport: @escaping @Sendable () -> AppleNativeVoiceTransport) {
+            self.makeTransport = makeTransport
+            usesProviderListening = qwen38Lab
+        }
+
+        // Carry route and playback facts only. The provider supplies the speech interval.
+        func qwen38ListeningBoundary(
+            for frame: MacSpeechAudioFrame, binding: MacSpeechRealtimeBrainInputBinding
+        ) async -> RealtimeBrainLocalAudioActivity? {
+            guard usesProviderListening else { return nil }
+            guard let graph = transport, let current = identity,
+                  let configured = try? await graph.configuredGraph(),
+                  transport === graph, session == binding.session,
+                  identity?.capture == current.capture, identity?.playback == current.playback,
+                  serviceTask != nil, outputState != .failed,
+                  frame.captureGeneration == binding.captureGeneration,
+                  binding.captureGeneration == current.capture.generation,
+                  let packet = facts.deliveredCapture[frame.sequenceNumber],
+                  packet.identity == current.capture,
+                  packet.hasFreshTiming(now: DispatchTime.now().uptimeNanoseconds),
+                  configured.defaults.input != 0, configured.defaults.output != 0
+            else { return RealtimeBrainLocalAudioActivity.none }
+            let lastOutput = facts.lastNonzeroSubmission
+            if lastOutput != nil && lastOutput?.hostTimeNanoseconds == nil {
+                return RealtimeBrainLocalAudioActivity.none
+            }
+            return RealtimeBrainLocalAudioActivity(
+                kind: .none, residentPlaybackSequence: current.playback.token,
+                residentPlaybackActive: playback != nil,
+                lastAudibleResidentRenderTimestampNanoseconds: lastOutput?.hostTimeNanoseconds,
+                sourceGateEpoch: 0, routeStable: true,
+                inputDeviceAvailable: true, outputDeviceAvailable: true
+            )
+        }
+    #endif
+
     func reserveCaptureGeneration() -> UInt64? {
         guard transport == nil, preparedGeneration == nil, configurationSerial < UInt64.max else { return nil }
         configurationSerial += 1

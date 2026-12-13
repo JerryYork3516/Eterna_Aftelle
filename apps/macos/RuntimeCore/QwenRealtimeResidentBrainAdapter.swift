@@ -13,6 +13,13 @@ nonisolated struct QwenRealtimeResidentBrainConfiguration:
     let defaultProviderVoiceID: String
     let acknowledgementTimeout: Duration
 
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+    static let appleVPLabModelID = "qwen3.8-omni-flash-realtime"
+    static let appleVPLabSystemVoice = "longanlingxin"
+
+    var isAppleVPQwen38Lab: Bool { modelID == Self.appleVPLabModelID }
+    #endif
+
     init(
         endpoint: URL,
         modelID: String = Self.supportedModelID,
@@ -35,6 +42,7 @@ nonisolated private struct QwenResolvedRealtimeVoice:
 }
 
 nonisolated private struct QwenRealtimeTurnDetectionEcho: Sendable {
+    let voice: String?
     let type: String?
     let threshold: Double?
     let silenceDurationMilliseconds: Int?
@@ -124,7 +132,8 @@ nonisolated private struct QwenRealtimeResidentBrainCodec: Sendable {
     func initialSessionUpdate(
         instructions: String,
         tools: [RealtimeBrainToolAdvertisement],
-        voice: QwenResolvedRealtimeVoice
+        voice: QwenResolvedRealtimeVoice,
+        turnDetectionType: String
     ) throws -> String {
         let toolObjects: [[String: Any]] = try tools.map { tool in
             guard let object = try? JSONSerialization.jsonObject(
@@ -154,7 +163,7 @@ nonisolated private struct QwenRealtimeResidentBrainCodec: Sendable {
                     "model": "qwen3-asr-flash-realtime"
                 ],
                 "turn_detection": [
-                    "type": QwenRealtimeTurnDetectionPolicy.type,
+                    "type": turnDetectionType,
                     "threshold": QwenRealtimeTurnDetectionPolicy.threshold,
                     "silence_duration_ms": QwenRealtimeTurnDetectionPolicy
                         .silenceDurationMilliseconds,
@@ -449,6 +458,7 @@ nonisolated private struct QwenRealtimeResidentBrainCodec: Sendable {
             return nil
         }
         return QwenRealtimeTurnDetectionEcho(
+            voice: session["voice"] as? String,
             type: value["type"] as? String,
             threshold: value["threshold"] as? Double,
             silenceDurationMilliseconds:
@@ -757,6 +767,20 @@ actor QwenRealtimeResidentBrainAdapter:
     private let diagnosticBuffer: NativeSpeechDiagnosticBuffer?
     private let codec = QwenRealtimeResidentBrainCodec()
 
+    private var usesSupportedModel: Bool {
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration.isAppleVPQwen38Lab { return true }
+        #endif
+        return QwenRealtimeResidentBrainConfiguration.supportedModelIDs.contains(configuration.modelID)
+    }
+
+    private var turnDetectionType: String {
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration.isAppleVPQwen38Lab { return "semantic_vad_ec" }
+        #endif
+        return QwenRealtimeTurnDetectionPolicy.type
+    }
+
     private var lifecycle = Lifecycle.closed
     private var identity: RealtimeBrainSessionIdentity?
     private var closedSessionIdentity: RealtimeBrainSessionIdentity?
@@ -864,9 +888,7 @@ actor QwenRealtimeResidentBrainAdapter:
         }
         // Freeze the selected configuration until this session is fully closed.
         configuration = configurationProvider?() ?? configuration
-        guard QwenRealtimeResidentBrainConfiguration.supportedModelIDs
-                .contains(configuration.modelID),
-              !configuration.keyRef.isEmpty else {
+        guard usesSupportedModel, !configuration.keyRef.isEmpty else {
             throw RealtimeResidentBrainError.unavailable
         }
         let resolvedVoice = try resolveVoiceBinding(
@@ -900,7 +922,8 @@ actor QwenRealtimeResidentBrainAdapter:
             try await send(codec.initialSessionUpdate(
                 instructions: "Runtime context bootstrap pending.",
                 tools: runtimeTools,
-                voice: resolvedVoice
+                voice: resolvedVoice,
+                turnDetectionType: turnDetectionType
             ))
             recordTurnDetectionRequest()
             let sessionUpdate = try await receiveHandshakeEvent()
@@ -1523,7 +1546,8 @@ actor QwenRealtimeResidentBrainAdapter:
             try await send(codec.initialSessionUpdate(
                 instructions: Self.instructions(from: contextSectionsByScope),
                 tools: runtimeTools,
-                voice: resolvedVoice
+                voice: resolvedVoice,
+                turnDetectionType: turnDetectionType
             ))
             recordTurnDetectionRequest()
             let sessionUpdate = try await receiveHandshakeEvent()
@@ -3416,8 +3440,16 @@ actor QwenRealtimeResidentBrainAdapter:
                 throw invalidQwenReceiveEvent("turn_detection_incomplete")
             }
         }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration.isAppleVPQwen38Lab,
+           requiresCompletePolicy || value.voice != nil {
+            guard let resolvedVoice, value.voice == resolvedVoice.voiceID else {
+                throw invalidQwenReceiveEvent("lab_voice_mismatch")
+            }
+        }
+        #endif
         if let type = value.type,
-           type != QwenRealtimeTurnDetectionPolicy.type {
+           type != turnDetectionType {
             throw invalidQwenReceiveEvent("turn_detection_type")
         }
         if let threshold = value.threshold,
@@ -3444,7 +3476,7 @@ actor QwenRealtimeResidentBrainAdapter:
                 category: "qwen_turn_detection_requested",
                 routeKind: .realtimeBrain,
                 turnGeneration: identity?.generation,
-                disposition: "type=\(QwenRealtimeTurnDetectionPolicy.type)"
+                disposition: "type=\(turnDetectionType)"
                     + ";threshold=\(QwenRealtimeTurnDetectionPolicy.threshold)"
                     + ";silence_ms=\(QwenRealtimeTurnDetectionPolicy.silenceDurationMilliseconds)"
                     + ";create_response=false"
@@ -3556,6 +3588,14 @@ actor QwenRealtimeResidentBrainAdapter:
         guard !defaultVoiceID.isEmpty else {
             throw RealtimeResidentBrainError.voiceBindingUnavailable
         }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if configuration.isAppleVPQwen38Lab {
+            guard binding.mode == .providerDefault,
+                  defaultVoiceID == QwenRealtimeResidentBrainConfiguration.appleVPLabSystemVoice else {
+                throw RealtimeResidentBrainError.voiceBindingUnavailable
+            }
+        }
+        #endif
         switch binding.mode {
         case .providerDefault:
             guard binding.voiceProfileID == nil,

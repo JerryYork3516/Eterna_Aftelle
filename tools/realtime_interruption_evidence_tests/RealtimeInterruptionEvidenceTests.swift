@@ -4519,6 +4519,12 @@ private struct RealtimeInterruptionEvidenceTests {
             }
         #endif
         #if NATIVE_VOICE_P3_OFFLINE_TEST
+            #if APPLE_VP_QWEN38_LAB
+            if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--apple-vp-qwen38-lab" {
+                try await runAppleVPQwen38Lab(fixture: URL(fileURLWithPath: CommandLine.arguments[2]))
+                return
+            }
+            #endif
             if CommandLine.arguments.dropFirst().elementsEqual(["--native-voice-p3"]) {
                 try await runNativeVoiceP3()
                 return

@@ -19,6 +19,23 @@
             print("native_voice_p3_device_access=ZERO")
         }
 
+        #if APPLE_VP_QWEN38_LAB
+        static func runAppleVPQwen38Lab(fixture: URL) async throws {
+            let base = ["aftelle", "--apple-vp-qwen38-lab"]
+            let authorized = base + ["--authorize-qwen38-system-test-voice"]
+            expect(AppleNativeVoiceAcousticLabLaunch.isQwen38(base), "preview selects the joint window")
+            expect(!AppleNativeVoiceAcousticLabLaunch.authorizesSystemVoice(base), "preview cannot enable the system voice")
+            expect(AppleNativeVoiceAcousticLabLaunch.authorizesSystemVoice(authorized), "explicit authorization selects the test voice")
+            expect(!AppleNativeVoiceAcousticLabLaunch.isQwen38(authorized + ["--extra"]), "extra arguments fail closed")
+            expect(!AppleNativeVoiceAcousticLabLaunch.isAllowed(authorized, deviceBuildAuthorized: false), "offline build cannot start devices")
+            try await testNativeVoicePlaybackAndClear()
+            try await testNativeVoiceController(fixture: fixture, qwen38ModelVAD: true, omitListeningBoundary: true)
+            try await testNativeVoiceController(fixture: fixture, qwen38ModelVAD: true)
+            print("apple_vp_qwen38_controller_checks=\(checks) PASS")
+            print("apple_vp_qwen38_device_access=ZERO")
+        }
+        #endif
+
         static func testNativeVoiceTimingUnavailable() {
             let identity = NativeVoiceIdentity(
                 authority: .init(runtimeGeneration: 1, routeEpoch: 2, configurationID: 3),
@@ -158,15 +175,29 @@
                    "partial startup rolls back and leaves no active source")
         }
 
-        static func testNativeVoiceController(verifyCloseout: Bool = false) async throws {
+        static func testNativeVoiceController(
+            verifyCloseout: Bool = false,
+            fixture: URL = URL(fileURLWithPath: "apps/macos/Aftelle/Fixtures/Stage7_5/resident_stage7_5_fixture_v1.digital_resident"),
+            qwen38ModelVAD: Bool = false,
+            omitListeningBoundary: Bool = false
+        ) async throws {
             let hardware = FakeVoiceHardware()
+            #if APPLE_VP_QWEN38_LAB
+            let adapter = MacSpeechNativeRealtimeSession(
+                qwen38Lab: qwen38ModelVAD && !omitListeningBoundary, makeTransport: { hardware.makeTransport() }
+            )
+            #else
             let adapter = MacSpeechNativeRealtimeSession(makeTransport: { hardware.makeTransport() })
+            #endif
             let provider = R81RealtimeProvider()
             await provider.enableInterruptReceiveWake()
             let router = ProviderRouter(credentialReader: R81CredentialReader(), realtimeResidentBrainProvider: provider)
             let runtime = RuntimeCore(
                 executionEngine: ExecutionEngine(providerRouter: router), providerRouter: router, sessionStore: SessionStore()
             )
+            #if APPLE_VP_QWEN38_LAB
+            if qwen38ModelVAD { runtime.enableAppleVPQwen38LabModelVAD() }
+            #endif
             let legacyCapture = R81AudioCapture(acousticEchoHost: MacSpeechAcousticEchoHost(mode: .appleVoiceProcessing))
             let legacyPlayer = FakeMacSpeechAudioOutputPlayer()
             let controller = AppController(
@@ -179,7 +210,6 @@
                 ),
                 realtimeAudioBackend: .appleNativeCandidate(adapter)
             )
-            let fixture = URL(fileURLWithPath: "apps/macos/Aftelle/Fixtures/Stage7_5/resident_stage7_5_fixture_v1.digital_resident")
             controller.debugImportResident(from: fixture)
             expect(controller.isResidentTextInputAvailable, "controller imports the offline fixture")
             await controller.startRealtimeResidentBrainRoute()
@@ -198,12 +228,51 @@
                 }
             }
             defer { renderer.cancel() }
+            let firstTurn = RealtimeBrainEventIdentity(
+                session: session, turnID: target.turnID, responseID: nil, contextRevision: 1
+            )
+            let initialPackets = qwen38ModelVAD ? 14 : 0
+            let finalSequence: UInt64 = qwen38ModelVAD ? 4 : 2
+            if qwen38ModelVAD {
+                let start = monotonicNow()
+                try await feedNativeCapture(engine, packets: 5, samplePosition: 0, hostStart: start, includeNearEnd: true)
+                await waitUntil("initial captured frames reach provider") { await provider.audioCount() >= 3 }
+                await provider.enqueue(.init(identity: firstTurn, sequence: 2, kind: .userSpeechStarted))
+                try await feedNativeCapture(
+                    engine, packets: initialPackets - 5, samplePosition: 5 * 882,
+                    hostStart: start + 100_000_000, includeNearEnd: true
+                )
+                await waitUntil("input advances during speech") { await provider.audioCount() >= initialPackets - 2 }
+                await provider.enqueue(.init(identity: firstTurn, sequence: 3, kind: .userSpeechStopped))
+                await waitUntil("provider speech stop delivered") { await provider.hasPendingReceive() }
+                let early = await provider.responseCreateCount()
+                expect(early == 0, "no reply on VAD alone")
+            }
             await provider.enqueue(RealtimeResidentBrainEvent(
-                identity: .init(session: session, turnID: target.turnID, responseID: nil, contextRevision: 1),
-                sequence: 2, kind: .userTranscriptFinal("synthetic voice test")
+                identity: firstTurn, sequence: finalSequence,
+                kind: .userTranscriptFinal(qwen38ModelVAD ? "请从一数到二十" : "synthetic voice test")
             ))
+            if qwen38ModelVAD {
+                for _ in 0 ..< 400 {
+                    if await provider.responseCreateCount() > 0 { break }
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                let commands = await provider.recordedResponseCreateCommands()
+                let snapshot = runtime.realtimeUtteranceCompletionDebugSnapshot()
+                print("first_turn boundary=\(!omitListeningBoundary) listening=\(snapshot.providerListeningAuthorizationCount) creates=\(commands.count)")
+                if omitListeningBoundary {
+                    expect(commands.isEmpty && snapshot.providerListeningAuthorizationCount == 0,
+                           "missing route facts prevent reply even with the same VAD and transcript")
+                    await controller.stopRealtimeFullDuplexSpeech()
+                    return
+                }
+                expect(commands.count == 1 && commands.first?.identity == firstTurn,
+                       "Runtime must request the first response before any fake downlink is supplied")
+                expect(snapshot.providerListeningAuthorizationCount == 1 && snapshot.claimedAcousticSequence == 0,
+                       "the model interval uses live route facts without synthetic near-end evidence")
+            }
             await provider.enqueue(RealtimeResidentBrainEvent(
-                identity: eventIdentity(target), sequence: 3, kind: .residentAudioDelta(nativeResidentPCM())
+                identity: eventIdentity(target), sequence: finalSequence + 1, kind: .residentAudioDelta(nativeResidentPCM())
             ))
             await waitUntil("Source nonzero render drives Controller speaking") {
                 controller.realtimeFullDuplexSpeechStatus.phase == .speaking
@@ -217,30 +286,39 @@
                    "the explicit candidate drives both Bridges without the frozen audio backend")
 
             let capturedAt = monotonicNow()
-            await adapter.setShadowEvidence { capture, render in shadowMetrics(capture, render, nearEnd: false) }
-            try await feedNativeCapture(engine, packets: 5, samplePosition: 0, hostStart: capturedAt)
-            await waitUntil("provider receives captured PCM") { await provider.audioCount() >= 3 }
+            if !qwen38ModelVAD {
+                await adapter.setShadowEvidence { capture, render in shadowMetrics(capture, render, nearEnd: false) }
+            }
+            try await feedNativeCapture(engine, packets: 5, samplePosition: initialPackets * 882, hostStart: capturedAt)
+            await waitUntil("provider receives captured PCM") { await provider.audioCount() >= initialPackets + 3 }
             let input = await provider.lastAudioFrame()!
             expect(input.bytes.count == 960 && input.identity == session && input.bytes.contains { $0 != 0 },
                    "24 kHz converted PCM crosses InputBridge and Runtime into the Fake Provider")
-            await waitUntil("pure echo receives negative classification") {
-                runtime.realtimeAcousticObservationDebugSnapshot().records.contains {
-                    $0.observation.classification == .farEndDominant && $0.disposition == .observed
+            if qwen38ModelVAD {
+                let interrupts = await provider.interruptCount()
+                expect(interrupts == 0 && !runtime.realtimeInterruptionEvidenceDebugSnapshot().hasAcousticEvidence,
+                       "native PCM uplink alone does not authorize interruption")
+                await provider.holdInterrupt()
+                await provider.enqueue(proposalEvent(target, sequence: finalSequence + 2))
+            } else {
+                await waitUntil("pure echo receives negative classification") {
+                    runtime.realtimeAcousticObservationDebugSnapshot().records.contains {
+                        $0.observation.classification == .farEndDominant && $0.disposition == .observed
+                    }
                 }
+                let proposalReceiveCount = await provider.receiveCount()
+                await provider.enqueue(proposalEvent(target, sequence: 4))
+                await waitUntil("semantic proposal consumed for noise control") {
+                    await provider.receiveCount() > proposalReceiveCount
+                }
+                let echoInterrupts = await provider.interruptCount()
+                expect(echoInterrupts == 0, "echo-only evidence plus a semantic proposal does not interrupt")
+                await provider.holdInterrupt()
+                await adapter.setShadowEvidence { capture, render in shadowMetrics(capture, render, nearEnd: true) }
+                try await feedNativeCapture(
+                    engine, packets: 5, samplePosition: 5 * 882, hostStart: capturedAt + 100_000_000, includeNearEnd: true
+                )
             }
-            let proposalReceiveCount = await provider.receiveCount()
-            await provider.enqueue(proposalEvent(target, sequence: 4))
-            await waitUntil("semantic proposal consumed for noise control") {
-                await provider.receiveCount() > proposalReceiveCount
-            }
-            let echoInterrupts = await provider.interruptCount()
-            expect(echoInterrupts == 0, "echo-only evidence plus a semantic proposal does not interrupt")
-
-            await provider.holdInterrupt()
-            await adapter.setShadowEvidence { capture, render in shadowMetrics(capture, render, nearEnd: true) }
-            try await feedNativeCapture(
-                engine, packets: 5, samplePosition: 5 * 882, hostStart: capturedAt + 100_000_000, includeNearEnd: true
-            )
             for _ in 0 ..< 400 {
                 if await provider.isInterruptHeld(), await adapter.lastClearCompletedAtNanoseconds != nil { break }
                 try await Task.sleep(for: .milliseconds(5))
@@ -278,10 +356,10 @@
             }
             let oldWireReceiveCount = await provider.receiveCount()
             await provider.enqueue(RealtimeResidentBrainEvent(
-                identity: eventIdentity(target), sequence: 5, kind: .residentAudioDelta(audioDelta(sequence: 2))
+                identity: eventIdentity(target), sequence: finalSequence + 3, kind: .residentAudioDelta(audioDelta(sequence: 2))
             ))
             await provider.enqueue(RealtimeResidentBrainEvent(
-                identity: eventIdentity(target), sequence: 6, kind: .residentSpeakingStopped
+                identity: eventIdentity(target), sequence: finalSequence + 4, kind: .residentSpeakingStopped
             ))
             await waitUntil("late wire audio and EOS receive no native playback target") {
                 await provider.receiveCount() >= oldWireReceiveCount + 2
@@ -292,7 +370,7 @@
                 try await verifyNativeVoiceContentFence(adapter, engine: engine, provider: provider)
             }
             let newStart = monotonicNow()
-            try await feedNativeCapture(engine, packets: 5, samplePosition: 10 * 882, hostStart: newStart)
+            try await feedNativeCapture(engine, packets: 5, samplePosition: (initialPackets + 10) * 882, hostStart: newStart)
             await waitUntil("N+1 packets cross the same graph") {
                 await provider.lastAudioFrame()?.identity.generation == session.generation + 1
             }

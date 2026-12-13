@@ -170,7 +170,7 @@ private struct NativeVoiceAcousticLabApp: App {
     @StateObject private var controller = AppController()
 
     var body: some Scene {
-        Window(String(localized: "nativeVoiceAcousticLab.title"), id: "native-voice-acoustic-lab") {
+        Window(title, id: "native-voice-acoustic-lab") {
             NativeVoiceAcousticLabView(controller: controller)
                 .task {
                     appDelegate.controller = controller
@@ -179,6 +179,13 @@ private struct NativeVoiceAcousticLabApp: App {
         }
         .defaultSize(width: 560, height: 620)
         .windowResizability(.contentMinSize)
+    }
+
+    private var title: String {
+        #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+        if controller.isAppleVPQwen38Lab { return String(localized: "nativeVoiceAcousticLab.qwen38.title") }
+        #endif
+        return String(localized: "nativeVoiceAcousticLab.title")
     }
 }
 
@@ -201,7 +208,15 @@ private struct NativeVoiceAcousticLabView: View {
                     Divider()
                     sessionControls(evidence)
                     Divider()
+                    #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+                    if controller.isAppleVPQwen38Lab {
+                        jointInstructions(evidence)
+                    } else {
+                        stageControls(graph: graph, evidence: evidence)
+                    }
+                    #else
                     stageControls(graph: graph, evidence: evidence)
+                    #endif
                 }
                 .padding(20)
             }
@@ -214,8 +229,15 @@ private struct NativeVoiceAcousticLabView: View {
             }
             Button(String(localized: "nativeVoiceAcousticEvidence.cancel"), role: .cancel) {}
         } message: {
-            Text(text("startConsent"))
+            Text(startConsent)
         }
+    }
+
+    private var startConsent: String {
+        #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+        if controller.isAppleVPQwen38Lab { return text("qwen38.startConsent") }
+        #endif
+        return text("startConsent")
     }
 
     private func deviceStatus(_ graph: NativeVoiceTransportReadback?) -> some View {
@@ -269,9 +291,24 @@ private struct NativeVoiceAcousticLabView: View {
         }
         return VStack(alignment: .leading, spacing: 6) {
             LabeledContent(text("provider"), value: providerStatus)
-            LabeledContent(text("session"), value: String(describing: controller.realtimeFullDuplexSpeechStatus.phase))
+            #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+            if controller.isAppleVPQwen38Lab {
+                Text(text("qwen38.systemVoice"))
+                if !controller.appleVPQwen38SystemVoiceAuthorized {
+                    Text(text("qwen38.waitingForAuthorization")).foregroundStyle(.secondary)
+                }
+                if !controller.isResidentTextInputAvailable && !controller.canStopRealtimeFullDuplexSpeech {
+                    Button(String(localized: "particleDebug.importDR"), action: importResident)
+                }
+            }
+            #endif
+            let phase = controller.realtimeFullDuplexSpeechStatus.phase
+            let phaseKey = "realtimeSpeech.status." + phase.rawValue
+            LabeledContent(text("session"), value: phase == .idle
+                ? text("session.idle") : String(localized: String.LocalizationValue(phaseKey)))
             LabeledContent(String(localized: "nativeVoiceAcousticEvidence.title"), value: text("evidence.\(evidence)"))
-            if let status = controller.realtimeSpeechDiagnosticStatusKey {
+            if let status = controller.realtimeSpeechDiagnosticStatusKey,
+               status != "nativeVoiceAcousticEvidence.armed" || evidence == .armed {
                 Text(String(localized: String.LocalizationValue(status)))
                     .foregroundStyle(.secondary)
             }
@@ -279,8 +316,8 @@ private struct NativeVoiceAcousticLabView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     LabeledContent(text("failureStage"), value: text("failure.\(failure.stage.rawValue)"))
                     LabeledContent(text("routeError"), value: failure.code)
-                    LabeledContent(text("errorDomain"), value: failure.domain ?? "UNKNOWN")
-                    LabeledContent(text("errorCode"), value: failure.underlyingCode.map(String.init) ?? "UNKNOWN")
+                    LabeledContent(text("errorDomain"), value: failure.domain ?? text("unknown"))
+                    LabeledContent(text("errorCode"), value: failure.underlyingCode.map(String.init) ?? text("unknown"))
                 }
                 .textSelection(.enabled)
             }
@@ -297,6 +334,32 @@ private struct NativeVoiceAcousticLabView: View {
             }
         }
     }
+
+    #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+    @ViewBuilder
+    private func jointInstructions(_ evidence: MacSpeechNativeAcousticEvidence.Phase) -> some View {
+        if controller.canStopRealtimeFullDuplexSpeech {
+            Text(text("qwen38.speak"))
+        } else if evidence == .ended || evidence == .saved {
+            if evidence == .ended { Text(text("qwen38.ended")) }
+            Button(String(localized: "particleDebug.realtimeDiagnostics.export")) {
+                controller.exportRealtimeSpeechDiagnostics()
+            }
+        } else if controller.nativeVoiceAcousticLabPreflight == .ready,
+                  controller.appleVPQwen38SystemVoiceAuthorized, evidence == .off || evidence == .armed {
+            Text(text(evidence == .off ? "qwen38.arm" : "qwen38.begin"))
+        }
+    }
+
+    private func importResident() {
+        guard let type = UTType(filenameExtension: "digital_resident") else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [type]
+        if panel.runModal() == .OK, let url = panel.url {
+            controller.debugImportResident(from: url)
+        }
+    }
+    #endif
 
     private func stageControls(
         graph: NativeVoiceTransportReadback?, evidence: MacSpeechNativeAcousticEvidence.Phase
@@ -317,24 +380,25 @@ private struct NativeVoiceAcousticLabView: View {
     }
 
     private func text(_ key: String) -> String {
-        String(localized: String.LocalizationValue("nativeVoiceAcousticLab.\(key)"))
+        let fullKey = "nativeVoiceAcousticLab." + key
+        return String(localized: String.LocalizationValue(fullKey))
     }
 
     private func setting(_ state: Bool?) -> String {
         switch state {
-        case true: "ON"
-        case false: "OFF"
-        case nil: "UNKNOWN"
+        case true: text("on")
+        case false: text("off")
+        case nil: text("unknown")
         }
     }
 
     private func deviceName(_ device: MacSpeechAudioDevice?) -> String {
-        guard let device else { return "UNKNOWN" }
+        guard let device else { return text("unknown") }
         return device.isAvailable ? device.name : text("preflight.deviceUnavailable")
     }
 
     private func format(_ format: NativeVoiceIOFormat?) -> String {
-        guard let format else { return "UNKNOWN" }
+        guard let format else { return text("unknown") }
         let layout = text(format.interleaved ? "format.interleaved" : "format.planar")
         return "\(format.sampleRate.formatted()) Hz · \(format.channels) ch · Float32 · \(layout)"
     }

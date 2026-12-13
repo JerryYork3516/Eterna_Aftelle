@@ -257,18 +257,47 @@ nonisolated enum Stage75QwenRealtimeModel: String, CaseIterable, Sendable {
 
     nonisolated enum AppleNativeVoiceAcousticLabLaunch {
         static let argument = "--apple-native-voice-acoustic-lab"
+        static let qwen38Argument = "--apple-vp-qwen38-lab"
+        static let systemVoiceAuthorization = "--authorize-qwen38-system-test-voice"
 
         static func isRequested(_ arguments: [String]) -> Bool {
-            arguments.dropFirst().contains { $0 == argument || $0.hasPrefix(argument + "=") }
+            arguments.dropFirst().contains {
+                $0 == argument || $0.hasPrefix(argument + "=")
+                    || $0 == qwen38Argument || $0.hasPrefix(qwen38Argument + "=")
+            }
         }
 
         static func isAllowed(_ arguments: [String], deviceBuildAuthorized: Bool) -> Bool {
             #if APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED
-                deviceBuildAuthorized && arguments.dropFirst().elementsEqual([argument])
+                guard deviceBuildAuthorized else { return false }
+                #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+                    if isQwen38(arguments) { return true }
+                #endif
+                return arguments.dropFirst().elementsEqual([argument])
             #else
                 false
             #endif
         }
+
+        #if APPLE_VP_QWEN38_LAB
+        static func isQwen38(_ arguments: [String]) -> Bool {
+            arguments.dropFirst().elementsEqual([qwen38Argument]) || authorizesSystemVoice(arguments)
+        }
+
+        static func authorizesSystemVoice(_ arguments: [String]) -> Bool {
+            arguments.dropFirst().elementsEqual([qwen38Argument, systemVoiceAuthorization])
+        }
+
+        static var qwen38Configuration: QwenRealtimeResidentBrainConfiguration {
+            let model = QwenRealtimeResidentBrainConfiguration.appleVPLabModelID
+            return QwenRealtimeResidentBrainConfiguration(
+                endpoint: URL(string: "wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=\(model)")!,
+                modelID: model,
+                keyRef: ProviderKeychainStore.qwenKeyRef,
+                defaultProviderVoiceID: QwenRealtimeResidentBrainConfiguration.appleVPLabSystemVoice
+            )
+        }
+        #endif
     }
 
     #if APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED
@@ -1162,6 +1191,10 @@ final class AppController: ObservableObject {
     #if DEBUG
         private var nativeVoiceDebugAdmission = AppleNativeVoiceDebugAdmission.off
         private var isNativeVoiceAcousticLabMode = false
+        #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+        private(set) var isAppleVPQwen38Lab = false
+        private(set) var appleVPQwen38SystemVoiceAuthorized = false
+        #endif
     #endif
     #if DEBUG && (APPLE_NATIVE_VOICE_ACOUSTIC_EVIDENCE_AUTHORIZED || NATIVE_VOICE_ACOUSTIC_EVIDENCE_OFFLINE_TEST)
         private var nativeVoiceEvidenceSession: MacSpeechNativeRealtimeSession? {
@@ -1436,11 +1469,27 @@ final class AppController: ObservableObject {
             nativeVoiceDebugAdmission = admission
             isNativeVoiceAcousticLabMode = admission == .admitted
                 && AppleNativeVoiceAcousticLabLaunch.isRequested(arguments)
+            #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+                let jointLab = admission == .admitted
+                    && AppleNativeVoiceAcousticLabLaunch.isQwen38(arguments)
+                isAppleVPQwen38Lab = jointLab
+                appleVPQwen38SystemVoiceAuthorized = jointLab
+                    && AppleNativeVoiceAcousticLabLaunch.authorizesSystemVoice(arguments)
+            #endif
             isAppleVPAcousticTestMode = admission == .off
                 && AppleVPAcousticTestLaunchMode.isEnabled(arguments: arguments)
             #if APPLE_NATIVE_VOICE_P4_DEVICE_AUTHORIZED
                 realtimeAudioBackend = admission.backend {
-                    MacSpeechNativeRealtimeSession.appleVoiceProcessing()
+                    #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+                        if jointLab {
+                            return MacSpeechNativeRealtimeSession(qwen38Lab: true, makeTransport: {
+                                .directVPIO(
+                                    limits: .init(sameFrameDiagnostics: true), cleanup: .init(), splitPlayback: true
+                                )
+                            })
+                        }
+                    #endif
+                    return MacSpeechNativeRealtimeSession.appleVoiceProcessing()
                 }
             #endif
         #else
@@ -1474,8 +1523,20 @@ final class AppController: ObservableObject {
             let speechDiagnosticBuffer = NativeSpeechDiagnosticBuffer()
             nativeSpeechDiagnosticBuffer = speechDiagnosticBuffer
             realtimeSpeechDiagnosticAudioEngine = speechAudioEngine
+            #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+            let configurationProvider: @Sendable () -> QwenRealtimeResidentBrainConfiguration = {
+                if jointLab { return AppleNativeVoiceAcousticLabLaunch.qwen38Configuration }
+                return ProductionQwenRealtimeBrainConfiguration.value
+            }
+            #else
+            let configurationProvider: @Sendable () -> QwenRealtimeResidentBrainConfiguration = {
+                ProductionQwenRealtimeBrainConfiguration.value
+            }
+            #endif
             normalDependenciesFactory = {
-                Self.makeNormalDependencies(diagnosticBuffer: speechDiagnosticBuffer)
+                Self.makeNormalDependencies(
+                    diagnosticBuffer: speechDiagnosticBuffer, configurationProvider: configurationProvider
+                )
             }
             restoreNormalConfiguration()
         #else
@@ -1609,19 +1670,19 @@ final class AppController: ObservableObject {
         }
 
         private static func makeNormalDependencies(
-            diagnosticBuffer: NativeSpeechDiagnosticBuffer
+            diagnosticBuffer: NativeSpeechDiagnosticBuffer,
+            configurationProvider: @escaping @Sendable () -> QwenRealtimeResidentBrainConfiguration = {
+                ProductionQwenRealtimeBrainConfiguration.value
+            }
         ) -> NormalDependencies {
             let credentialStore = ProviderKeychainStore()
             let runtimeCore = QwenRealtimeRuntimeComposition.makeDebugRuntimeCore(
                 credentialReader: credentialStore,
                 diagnosticBuffer: diagnosticBuffer,
-                realtimeBrainConfiguration:
-                ProductionQwenRealtimeBrainConfiguration.value,
+                realtimeBrainConfiguration: configurationProvider(),
                 asrConfiguration: Stage7511QwenASRConfiguration.value,
                 ttsConfiguration: Stage7511QwenTTSConfiguration.value,
-                realtimeBrainConfigurationProvider: {
-                    ProductionQwenRealtimeBrainConfiguration.value
-                }
+                realtimeBrainConfigurationProvider: configurationProvider
             )
             return NormalDependencies(
                 orchestrationKernel: OrchestrationKernel(runtimeCore: runtimeCore),
@@ -1871,7 +1932,10 @@ final class AppController: ObservableObject {
         }
 
         var canStartNativeVoiceAcousticLab: Bool {
-            nativeVoiceAcousticLabPreflight == .ready && canStartRealtimeFullDuplexSpeech
+            #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+            if isAppleVPQwen38Lab && !appleVPQwen38SystemVoiceAuthorized { return false }
+            #endif
+            return nativeVoiceAcousticLabPreflight == .ready && canStartRealtimeFullDuplexSpeech
                 && nativeVoiceAcousticLabEvidencePhase == .armed
         }
 
@@ -4108,6 +4172,9 @@ final class AppController: ObservableObject {
     func startRealtimeResidentBrainRoute() async {
         #if DEBUG
             guard !isAppleVPAcousticTestMode else { return }
+            #if APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+                guard !isAppleVPQwen38Lab || appleVPQwen38SystemVoiceAuthorized else { return }
+            #endif
             guard nativeVoiceDebugAdmission != .sealed else {
                 publishRealtimeResidentBrainRouteFailure("native_voice_candidate_not_authorized")
                 return
@@ -4133,6 +4200,11 @@ final class AppController: ObservableObject {
         let attemptID = UUID()
         realtimeBrainRouteAttemptID = attemptID
         realtimeBrainSessionConfiguration = ProductionQwenRealtimeBrainConfiguration.value
+        #if DEBUG && APPLE_VP_QWEN38_LAB && NATIVE_VOICE_SAME_FRAME_DIAGNOSTICS && NATIVE_VOICE_DIRECT_VPIO
+            if isAppleVPQwen38Lab {
+                realtimeBrainSessionConfiguration = AppleNativeVoiceAcousticLabLaunch.qwen38Configuration
+            }
+        #endif
         resetRealtimeBrainMissingSpeechStopPresentation()
         realtimePassiveBackchannelPresentation = nil
         realtimeBrainSubtitlePresentation.reset()

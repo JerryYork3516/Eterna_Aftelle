@@ -635,6 +635,18 @@
 "nativeVoiceAcousticEvidence.saveFailed" = "No evidence file was sealed. Check that capture produced evidence and the private local cache is available.";
 
 "nativeVoiceAcousticLab.title" = "Native Voice Acoustic Test";
+"nativeVoiceAcousticLab.qwen38.title" = "Apple VP + Qwen3.8 Lab";
+"nativeVoiceAcousticLab.qwen38.systemVoice" = "System test voice: longanlingxin";
+"nativeVoiceAcousticLab.qwen38.waitingForAuthorization" = "Waiting for authorization to use the system test voice.";
+"nativeVoiceAcousticLab.qwen38.arm" = "When ready, authorize capture for this session. You will still need to start it manually.";
+"nativeVoiceAcousticLab.qwen38.begin" = "Start and confirm the acoustic test. Wait for Listening, then speak first.";
+"nativeVoiceAcousticLab.qwen38.speak" = "Once Listening appears, ask for a slow count from one to twenty. During the reply, ask to count backwards instead.";
+"nativeVoiceAcousticLab.qwen38.ended" = "Capture ended. To keep the recording, choose the local save option and confirm. Diagnostics can be exported separately.";
+"nativeVoiceAcousticLab.session.idle" = "Idle";
+"nativeVoiceAcousticLab.on" = "On";
+"nativeVoiceAcousticLab.off" = "Off";
+"nativeVoiceAcousticLab.unknown" = "Unavailable";
+"nativeVoiceAcousticLab.qwen38.startConsent" = "Start one Qwen3.8 session with the microphone, speakers and longanlingxin system test voice. Processed microphone audio is sent to Qwen3.8 during playback. Saving local evidence requires separate confirmation.";
 "nativeVoiceAcousticLab.preflight" = "Preflight";
 "nativeVoiceAcousticLab.preflight.checking" = "Checking";
 "nativeVoiceAcousticLab.preflight.ready" = "Ready for evidence authorization";

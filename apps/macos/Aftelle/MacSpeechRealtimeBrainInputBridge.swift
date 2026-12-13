@@ -704,6 +704,12 @@ actor MacSpeechRealtimeBrainInputBridge {
         for frame: MacSpeechAudioFrame,
         binding: MacSpeechRealtimeBrainInputBinding
     ) async -> MacSpeechRealtimeBrainInputActivity {
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        if let native = source as? MacSpeechNativeRealtimeSession,
+           let boundary = await native.qwen38ListeningBoundary(for: frame, binding: binding) {
+            return MacSpeechRealtimeBrainInputActivity(localActivity: boundary)
+        }
+        #endif
         guard let liveSnapshot = await source.residentAcousticSnapshot(),
               liveSnapshot.captureGeneration == binding.captureGeneration,
               liveSnapshot.playbackSequence

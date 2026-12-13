@@ -22,6 +22,7 @@ enum QwenRealtimeRuntimeComposition {
     }
 
     #if DEBUG
+    @MainActor
     static func makeDebugRuntimeCore(
         credentialReader: ProviderCredentialReading,
         diagnosticBuffer: NativeSpeechDiagnosticBuffer,
@@ -77,6 +78,11 @@ enum QwenRealtimeRuntimeComposition {
         )
         let runtime = makeRuntimeCore(router: router)
         runtime.attachNativeSpeechDiagnosticBuffer(diagnosticBuffer)
+        #if APPLE_VP_QWEN38_LAB
+        if realtimeBrainConfiguration.isAppleVPQwen38Lab {
+            runtime.enableAppleVPQwen38LabModelVAD()
+        }
+        #endif
         return runtime
     }
     #endif

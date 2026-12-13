@@ -5727,6 +5727,15 @@ public final class RuntimeCore {
         return await pendingRealtimeInterruption.task.value
     }
 
+    #if DEBUG && APPLE_VP_QWEN38_LAB
+    private var appleVPQwen38LabUsesModelVAD = false
+
+    @MainActor
+    func enableAppleVPQwen38LabModelVAD() {
+        appleVPQwen38LabUsesModelVAD = true
+    }
+    #endif
+
     @MainActor
     private func consumeRealtimeResidentBrainInterruptionEvidence(
         _ evidence: RealtimeInterruptionEvidence,
@@ -5810,30 +5819,36 @@ public final class RuntimeCore {
         }
         realtimeInterruptionEvidenceState = state
 
-        guard let acoustic = state.acoustic,
-              let semantic = state.semantic,
-              acoustic.identity.turnID == semantic.identity.turnID,
-              acoustic.identity.responseID == semantic.identity.responseID,
-              acoustic.identity.contextRevision
-                == semantic.identity.contextRevision,
-              Self.timestampsAreCorrelated(
-                acoustic.identity.timestampNanoseconds,
-                semantic.identity.timestampNanoseconds
-              ),
-              Self.timestampsAreCorrelated(
-                state.acousticReceivedAtNanoseconds,
-                state.semanticReceivedAtNanoseconds
-              ),
+        guard let semantic = state.semantic,
               let turnID = semantic.identity.turnID,
-              let responseID = semantic.identity.responseID,
-              case .acousticHost(let acousticFacts) = acoustic.source,
-              acousticFacts.nearEndDetected,
-              acousticFacts.farEndActive,
-              acousticFacts.sourceGateOpen,
-              acousticFacts.routeStable,
-              acousticFacts.inputDeviceAvailable,
-              acousticFacts.outputDeviceAvailable else {
+              let responseID = semantic.identity.responseID else {
             return .success(.observed)
+        }
+        #if DEBUG && APPLE_VP_QWEN38_LAB
+        let requiresAcousticEvidence = !appleVPQwen38LabUsesModelVAD
+        #else
+        let requiresAcousticEvidence = true
+        #endif
+        if requiresAcousticEvidence {
+            guard let acoustic = state.acoustic,
+                  acoustic.identity.turnID == semantic.identity.turnID,
+                  acoustic.identity.responseID == semantic.identity.responseID,
+                  acoustic.identity.contextRevision == semantic.identity.contextRevision,
+                  Self.timestampsAreCorrelated(
+                    acoustic.identity.timestampNanoseconds, semantic.identity.timestampNanoseconds
+                  ),
+                  Self.timestampsAreCorrelated(
+                    state.acousticReceivedAtNanoseconds, state.semanticReceivedAtNanoseconds
+                  ),
+                  case .acousticHost(let acousticFacts) = acoustic.source,
+                  acousticFacts.nearEndDetected,
+                  acousticFacts.farEndActive,
+                  acousticFacts.sourceGateOpen,
+                  acousticFacts.routeStable,
+                  acousticFacts.inputDeviceAvailable,
+                  acousticFacts.outputDeviceAvailable else {
+                return .success(.observed)
+            }
         }
 
         realtimeInterruptionEvidenceState = nil
