@@ -1782,8 +1782,7 @@ public final class RuntimeCore {
     }
 
     private struct RealtimeInterruptionTriggerKey: Hashable {
-        let session: RealtimeBrainSessionIdentity
-        let contextRevision: UInt64
+        let identity: RealtimeBrainEventIdentity
         let sequence: UInt64
         let kind: RealtimeInterruptionTriggerKind
     }
@@ -5866,13 +5865,15 @@ public final class RuntimeCore {
                 contextRevision: semantic.identity.contextRevision,
                 expectedTurnID: nil
             )
+        let confirmedAt = DispatchTime.now().uptimeNanoseconds
         let decision = RealtimeConfirmedInterruption(
             decisionID: UUID(),
             interruptedIdentity: session,
             nextIdentity: transition.nextIdentity,
             turnID: turnID,
             responseID: responseID,
-            hostCommand: .clearPlayback
+            hostCommand: .clearPlayback,
+            confirmedAtNanoseconds: confirmedAt
         )
         let task = Task { @MainActor [weak self] in
             guard let self else {
@@ -5895,8 +5896,7 @@ public final class RuntimeCore {
             RealtimeInterruptionTimingDebugSnapshot(
                 decisionID: decision.decisionID,
                 interruptedIdentity: decision.interruptedIdentity,
-                confirmedAtNanoseconds:
-                    DispatchTime.now().uptimeNanoseconds
+                confirmedAtNanoseconds: confirmedAt
             )
         #endif
         return .success(.confirmed(decision))
@@ -6615,8 +6615,7 @@ public final class RuntimeCore {
             return nil
         }
         return RealtimeInterruptionTriggerKey(
-            session: event.identity.session,
-            contextRevision: event.identity.contextRevision,
+            identity: event.identity,
             sequence: event.sequence,
             kind: kind
         )

@@ -180,14 +180,31 @@ nonisolated struct MacSpeechNativeCaptureQueueReadback: Encodable, Sendable {
 }
 
 #if DEBUG
+    nonisolated struct MacSpeechNativeInterruptionClear: Encodable, Sendable {
+        let decisionID: UUID
+        let turnID: UUID
+        let responseID: UUID
+        let generation: UInt64
+        let nextGeneration: UInt64
+        let confirmedAtNanoseconds: UInt64?
+        let controllerReceivedAtNanoseconds: UInt64
+        let hostCompletedAtNanoseconds: UInt64?
+        let requestedPlaybackToken: UInt64?
+        let playback: NativeVoiceIdentity.Playback?
+        let clearToken: UInt64?
+        let outcome: String
+    }
+
     extension MacSpeechNativeRealtimeFacts {
         func diagnosticReadback(
-            transport: NativeVoiceTransportReadback?, sealed: Bool, terminalReason: String?, clearedAt: UInt64?
+            transport: NativeVoiceTransportReadback?, sealed: Bool, terminalReason: String?, clearedAt: UInt64?,
+            interruptionClears: [MacSpeechNativeInterruptionClear], droppedInterruptionClears: Int
         ) -> MacSpeechNativeVoiceDiagnosticReadback {
             .init(
                 sealed: sealed, terminalReason: terminalReason, transport: transport, captureQueue: captureQueue,
                 lastSource: lastSource, lastNonzeroSubmission: lastNonzeroSubmission,
-                lastDigitalHandoff: lastDigitalHandoff, lastClearObservedAtNanoseconds: clearedAt
+                lastDigitalHandoff: lastDigitalHandoff, lastClearObservedAtNanoseconds: clearedAt,
+                interruptionClears: interruptionClears, droppedInterruptionClears: droppedInterruptionClears
             )
         }
     }
@@ -203,6 +220,8 @@ nonisolated struct MacSpeechNativeCaptureQueueReadback: Encodable, Sendable {
         let lastNonzeroSubmission: NativeVoiceRenderFact?
         let lastDigitalHandoff: NativeVoiceRenderFact?
         let lastClearObservedAtNanoseconds: UInt64?
+        let interruptionClears: [MacSpeechNativeInterruptionClear]
+        let droppedInterruptionClears: Int
     }
 #endif
 

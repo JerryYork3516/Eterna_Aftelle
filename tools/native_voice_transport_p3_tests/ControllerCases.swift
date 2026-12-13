@@ -36,8 +36,9 @@
             let data = try Data(contentsOf: fixture)
             try await testV3ProposalSafety(fixture: data)
             try await testV3PlaybackTail(fixture: data)
-            print("v3_controller_checks=\(checks) PASS")
             try await auditDecisionClaim(fixture: data)
+            try await testV3ClearTimingFailures()
+            print("v3_controller_checks=\(checks) PASS")
             #endif
             print("apple_vp_qwen38_controller_checks=\(checks) PASS")
             print("apple_vp_qwen38_device_access=ZERO")
@@ -116,12 +117,15 @@
             await waitUntil("old producer is bounded by native ring") {
                 await adapter.currentSnapshot().pressureWaitCount > 0
             }
+            let began = monotonicNow()
             let decision = RealtimeConfirmedInterruption(
                 decisionID: UUID(), interruptedIdentity: session, nextIdentity: next,
-                turnID: third.turnID, responseID: third.responseID, hostCommand: .clearPlayback
+                turnID: third.turnID, responseID: third.responseID, hostCommand: .clearPlayback,
+                confirmedAtNanoseconds: began
             )
-            let began = monotonicNow()
-            let clear = Task { await adapter.clearConfirmed(decision, confirmedAt: began) }
+            let clear = Task {
+                await adapter.clearConfirmed(decision, controllerReceivedAt: monotonicNow(), playbackToken: prepared.generation)
+            }
             let lease = engine.read().lease!
             await waitUntil("logical cancellation publishes a new token") {
                 nvt_rt_stats(lease.context).active_token > prepared.generation
@@ -134,14 +138,10 @@
             let completion = await adapter.lastClearCompletedAtNanoseconds
             expect(cleared.state == .prepared && completion.map { $0 - began <= 50_000_000 } == true,
                    "consumer-confirmed clear completes within the contract")
-            #if NATIVE_VOICE_V3_AUDIT
-            let earlierRuntimeConfirmation = began - 60_000_000
-            expect(completion.map { $0 - earlierRuntimeConfirmation > 50_000_000 } == true,
-                   "a synthetic pre-controller delay invalidates an otherwise timely local clear")
-            print("v3_timing_control=synthetic_60ms_before_controller host_only=PASS runtime_to_host=FAIL")
-            #endif
             _ = await backpressured.value
-            let duplicate = await adapter.clearConfirmed(decision, confirmedAt: began)
+            let duplicate = await adapter.clearConfirmed(
+                decision, controllerReceivedAt: monotonicNow(), playbackToken: prepared.generation
+            )
             expect(duplicate.state == .failed && nvt_rt_stats(lease.context).active_token == cleared.generation,
                    "duplicate confirmation has no additional clear effect")
             try await adapter.advanceGeneration(from: session, to: next)
@@ -158,9 +158,12 @@
             _ = await adapter.enqueue(pcm16Bytes: big, sequence: 1, generation: latePrepared.generation)
             let late = RealtimeConfirmedInterruption(
                 decisionID: UUID(), interruptedIdentity: next, nextIdentity: next,
-                turnID: lateTarget.turnID, responseID: lateTarget.responseID, hostCommand: .clearPlayback
+                turnID: lateTarget.turnID, responseID: lateTarget.responseID, hostCommand: .clearPlayback,
+                confirmedAtNanoseconds: monotonicNow() - 60_000_000
             )
-            let timedOut = await adapter.clearConfirmed(late, confirmedAt: monotonicNow() - 60_000_000)
+            let timedOut = await adapter.clearConfirmed(
+                late, controllerReceivedAt: monotonicNow(), playbackToken: latePrepared.generation
+            )
             let missed = await adapter.lastClearCompletedAtNanoseconds
             expect(timedOut.lastError == MacSpeechAudioOutputHostError.consumerTimedOut.rawValue && missed == nil,
                    "clear without timely callback cannot report completion")
@@ -361,6 +364,25 @@
                 && clearAt - timing.confirmedAtNanoseconds <= 50_000_000,
                 "the original Runtime confirmation to actual Source clear remains inside 50ms")
             print("native_voice_p3_confirmed_to_clear_ns=\(clearAt - timing.confirmedAtNanoseconds)")
+            #if NATIVE_VOICE_V3_AUDIT
+            if qwen38ModelVAD {
+                let evidence = await adapter.nativeVoiceDiagnosticReadback().interruptionClears
+                let record = evidence.last
+                let playback = record?.playback
+                expect(evidence.count == 1 && record?.decisionID == timing.decisionID
+                    && record?.turnID == target.turnID.rawValue && record?.responseID == target.responseID.rawValue
+                    && record?.generation == session.generation && record?.nextGeneration == session.generation + 1
+                    && playback?.authority.runtimeGeneration == session.generation
+                    && record?.requestedPlaybackToken == source.playback.token
+                    && playback?.token == source.playback.token && record?.clearToken == source.playback.token + 1,
+                       "evidence binds the same decision, response, generation, and tokens")
+                let receipt = record?.controllerReceivedAtNanoseconds
+                expect(record?.outcome == "completed" && record?.hostCompletedAtNanoseconds == clearAt
+                    && record?.confirmedAtNanoseconds == timing.confirmedAtNanoseconds
+                    && receipt.map { timing.confirmedAtNanoseconds <= $0 && $0 <= clearAt } == true,
+                       "R/C/H preserve the actual confirmation and Host acknowledgment")
+            }
+            #endif
             await provider.releaseInterrupt()
             await waitUntil("both Bridges rebind to N+1") {
                 controller.formalSpeechRouteDebugSnapshot.phase == .listening

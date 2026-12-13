@@ -17,6 +17,8 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
     #if DEBUG
         private var sealedTransport: NativeVoiceTransportReadback?
         private var terminalReason: String?
+        private var interruptionClears: [MacSpeechNativeInterruptionClear] = []
+        private var droppedInterruptionClears = 0
     #endif
     private var outputState = MacSpeechAudioOutputHostState.idle
     private var outputError: MacSpeechAudioOutputHostError?
@@ -109,6 +111,8 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
         #if DEBUG
             sealedTransport = nil
             terminalReason = nil
+            interruptionClears.removeAll(keepingCapacity: true)
+            droppedInterruptionClears = 0
         #endif
         lastClearCompletedAtNanoseconds = nil
         do {
@@ -241,16 +245,48 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
     }
 
     func clear() async -> MacSpeechAudioOutputHostSnapshot {
-        await clearPlayback(confirmedAt: DispatchTime.now().uptimeNanoseconds)
+        await clearPlayback(confirmedAt: DispatchTime.now().uptimeNanoseconds).snapshot
     }
 
     func clearConfirmed(
-        _ decision: RealtimeConfirmedInterruption, confirmedAt: UInt64
+        _ decision: RealtimeConfirmedInterruption, controllerReceivedAt: UInt64, playbackToken: UInt64?
     ) async -> MacSpeechAudioOutputHostSnapshot {
-        guard session == decision.interruptedIdentity, decision.hostCommand == .clearPlayback,
-              playback?.response.turnID == decision.turnID, playback?.response.responseID == decision.responseID
-        else { return snapshot(failing: .staleGeneration) }
-        return await clearPlayback(confirmedAt: confirmedAt)
+        let hostReceivedAt = DispatchTime.now().uptimeNanoseconds
+        let confirmedAt = decision.confirmedAtNanoseconds.flatMap {
+            0 < $0 && $0 <= controllerReceivedAt && controllerReceivedAt <= hostReceivedAt ? $0 : nil
+        }
+        let currentPlayback = identity?.playback
+        #if DEBUG
+            let configuration = configurationSerial
+        #endif
+        let result: ClearPlaybackResult
+        if let currentPlayback, currentPlayback.token == playbackToken,
+           session == decision.interruptedIdentity, decision.hostCommand == .clearPlayback,
+           playback?.response.turnID == decision.turnID, playback?.response.responseID == decision.responseID {
+            result = await clearPlayback(confirmedAt: confirmedAt)
+        } else {
+            result = .init(snapshot: snapshot(failing: .staleGeneration), outcome: .identityMismatch)
+        }
+        #if DEBUG
+            if configuration == configurationSerial {
+                if interruptionClears.count == 16 {
+                    interruptionClears.removeFirst()
+                    droppedInterruptionClears += 1
+                }
+                interruptionClears.append(.init(
+                    decisionID: decision.decisionID, turnID: decision.turnID.rawValue,
+                    responseID: decision.responseID.rawValue, generation: decision.interruptedIdentity.generation,
+                    nextGeneration: decision.nextIdentity.generation,
+                    confirmedAtNanoseconds: decision.confirmedAtNanoseconds,
+                    controllerReceivedAtNanoseconds: controllerReceivedAt,
+                    hostCompletedAtNanoseconds: result.acknowledgedAt,
+                    requestedPlaybackToken: playbackToken,
+                    playback: result.clearToken == nil ? nil : currentPlayback, clearToken: result.clearToken,
+                    outcome: result.outcome.rawValue
+                ))
+            }
+        #endif
+        return result.snapshot
     }
 
     func close() async -> MacSpeechAudioOutputHostSnapshot {
@@ -285,10 +321,21 @@ actor MacSpeechNativeRealtimeSession: MacSpeechRealtimeAudioCandidate, MacSpeech
 }
 
 private extension MacSpeechNativeRealtimeSession {
-    func clearPlayback(confirmedAt: UInt64) async -> MacSpeechAudioOutputHostSnapshot {
+    struct ClearPlaybackResult {
+        enum Outcome: String {
+            case completed, timedOut, invalidTiming, identityMismatch, incomplete
+        }
+
+        let snapshot: MacSpeechAudioOutputHostSnapshot
+        let outcome: Outcome
+        var clearToken: UInt64? = nil
+        var acknowledgedAt: UInt64? = nil
+    }
+
+    func clearPlayback(confirmedAt: UInt64?) async -> ClearPlaybackResult {
         guard let graph = transport, let current = identity, playback != nil,
               current.playback.token < UInt64.max, current.playback.epoch < UInt64.max else {
-            return fail(.invalidState)
+            return .init(snapshot: fail(.invalidState), outcome: .incomplete)
         }
         lastClearCompletedAtNanoseconds = nil
         let next = current.replacingPlayback(cancelled: true)
@@ -297,21 +344,37 @@ private extension MacSpeechNativeRealtimeSession {
         facts.invalidatePlayback()
         do {
             try await graph.cancelPlayback(current.playback, replacingWith: next.playback)
+            guard transport === graph, identity?.playback == next.playback else {
+                return .init(snapshot: snapshot(), outcome: .incomplete, clearToken: next.playback.token)
+            }
+            // Cancel and invalidate old PCM even when timing evidence is missing.
+            guard let confirmedAt else {
+                return .init(snapshot: fail(.consumerTimedOut), outcome: .invalidTiming, clearToken: next.playback.token)
+            }
             while transport === graph, identity?.playback == next.playback {
                 let progress = try await graph.progress()
-                guard transport === graph, identity?.playback == next.playback else { return snapshot() }
+                guard transport === graph, identity?.playback == next.playback else { break }
                 let now = DispatchTime.now().uptimeNanoseconds
-                guard now >= confirmedAt, now - confirmedAt <= 50_000_000 else { return fail(.consumerTimedOut) }
-                if progress.token == next.playback.token, progress.renderClearAcknowledged {
+                let acknowledged = progress.token == next.playback.token && progress.renderClearAcknowledged
+                guard now >= confirmedAt, now - confirmedAt <= 50_000_000 else {
+                    return .init(
+                        snapshot: fail(.consumerTimedOut), outcome: .timedOut, clearToken: next.playback.token,
+                        acknowledgedAt: acknowledged ? now : nil
+                    )
+                }
+                if acknowledged {
                     lastClearCompletedAtNanoseconds = now
                     outputState = .prepared
-                    return snapshot()
+                    return .init(
+                        snapshot: snapshot(), outcome: .completed, clearToken: next.playback.token, acknowledgedAt: now
+                    )
                 }
                 try await Task.sleep(for: .milliseconds(1))
             }
-            return snapshot()
+            return .init(snapshot: snapshot(), outcome: .incomplete, clearToken: next.playback.token)
         } catch {
-            return transport === graph ? fail(.playbackFailed) : snapshot()
+            let stillClearing = transport === graph && identity?.playback == next.playback
+            return .init(snapshot: stillClearing ? fail(.playbackFailed) : snapshot(), outcome: .incomplete)
         }
     }
 
@@ -424,7 +487,8 @@ extension MacSpeechNativeRealtimeSession {
             return facts.diagnosticReadback(
                 transport: graph === transport ? observed ?? sealedTransport : sealedTransport,
                 sealed: transport == nil && sealedTransport != nil,
-                terminalReason: terminalReason, clearedAt: lastClearCompletedAtNanoseconds)
+                terminalReason: terminalReason, clearedAt: lastClearCompletedAtNanoseconds,
+                interruptionClears: interruptionClears, droppedInterruptionClears: droppedInterruptionClears)
         }
     #endif
 

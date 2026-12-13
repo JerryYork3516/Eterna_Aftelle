@@ -990,7 +990,7 @@ nonisolated protocol MacSpeechRealtimeAudioCandidate: MacSpeechAudioFrameSourcin
     ) async throws -> MacSpeechAudioHostSnapshot
     func preparePlayback(identity: RealtimeBrainEventIdentity) async -> MacSpeechAudioOutputHostSnapshot
     func clearConfirmed(
-        _ decision: RealtimeConfirmedInterruption, confirmedAt: UInt64
+        _ decision: RealtimeConfirmedInterruption, controllerReceivedAt: UInt64, playbackToken: UInt64?
     ) async -> MacSpeechAudioOutputHostSnapshot
     func advanceGeneration(from: RealtimeBrainSessionIdentity, to: RealtimeBrainSessionIdentity) async throws
     func matchesAcousticObservation(_ observation: RealtimeAcousticObservation) async -> Bool
@@ -5287,7 +5287,8 @@ final class AppController: ObservableObject {
             return
         }
 
-        let confirmedAt = DispatchTime.now().uptimeNanoseconds
+        let controllerReceivedAt = DispatchTime.now().uptimeNanoseconds
+        let playbackToken = realtimeBrainPlaybackGeneration
         let transitionID = UUID()
         realtimeBrainGenerationTransitionID = transitionID
         realtimeBrainSubtitlePresentation.retire(
@@ -5328,7 +5329,9 @@ final class AppController: ObservableObject {
         if let candidate = realtimeAudioBackend.candidate {
             // Suspending either Bridge may cancel the task that delivered this decision.
             let clearTask = Task {
-                await candidate.clearConfirmed(decision, confirmedAt: confirmedAt)
+                await candidate.clearConfirmed(
+                    decision, controllerReceivedAt: controllerReceivedAt, playbackToken: playbackToken
+                )
             }
             clearedOutput = await clearTask.value
         } else {

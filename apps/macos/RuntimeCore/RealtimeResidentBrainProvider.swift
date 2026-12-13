@@ -828,6 +828,25 @@ nonisolated struct RealtimeConfirmedInterruption:
     let turnID: RealtimeBrainTurnID
     let responseID: RealtimeBrainResponseID
     let hostCommand: RealtimeInterruptionHostCommand
+    let confirmedAtNanoseconds: UInt64?
+
+    init(
+        decisionID: UUID,
+        interruptedIdentity: RealtimeBrainSessionIdentity,
+        nextIdentity: RealtimeBrainSessionIdentity,
+        turnID: RealtimeBrainTurnID,
+        responseID: RealtimeBrainResponseID,
+        hostCommand: RealtimeInterruptionHostCommand,
+        confirmedAtNanoseconds: UInt64? = nil
+    ) {
+        self.decisionID = decisionID
+        self.interruptedIdentity = interruptedIdentity
+        self.nextIdentity = nextIdentity
+        self.turnID = turnID
+        self.responseID = responseID
+        self.hostCommand = hostCommand
+        self.confirmedAtNanoseconds = confirmedAtNanoseconds
+    }
 }
 
 nonisolated enum RealtimeInterruptionDecision:

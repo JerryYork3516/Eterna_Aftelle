@@ -15,36 +15,28 @@
             await stack.provider.enqueue(valid)
             let accepted = try await runtime.receiveRealtimeResidentBrainEvent(session: target.session)
             expect(accepted == .accepted(valid), "control proposal reaches Runtime")
-            let wrong = R81Target(
-                session: target.session, turnID: target.turnID, responseID: .init(),
-                contextRevision: target.contextRevision
-            )
-            let mismatch = await runtime.claimRealtimeResidentBrainInterruptionDecision(
-                for: proposalEvent(wrong, sequence: valid.sequence)
-            )
+            for (turn, response) in [(target.turnID, RealtimeBrainResponseID()), (.init(), target.responseID)] {
+                let wrong = R81Target(
+                    session: target.session, turnID: turn, responseID: response, contextRevision: target.contextRevision
+                )
+                let mismatch = await runtime.claimRealtimeResidentBrainInterruptionDecision(
+                    for: proposalEvent(wrong, sequence: valid.sequence)
+                )
+                expectDecision(mismatch, equals: .ignored(.staleEvidence), "wrong turn or response cannot claim")
+            }
             let original = await runtime.claimRealtimeResidentBrainInterruptionDecision(for: valid)
+            let decision = confirmedDecision(original, message: "valid claimant retains its decision")
+            expectDecision(await runtime.claimRealtimeResidentBrainInterruptionDecision(for: valid),
+                           equals: .ignored(.staleEvidence), "original can only claim once")
             await waitUntil("claim audit holds exactly one transition") { await stack.provider.isInterruptHeld() }
             await stack.provider.releaseInterrupt()
-            let matched: Bool
-            let decision: RealtimeConfirmedInterruption
-            switch (mismatch, original) {
-            case let (.success(.ignored), .success(.confirmed(value))):
-                matched = true
-                decision = value
-            case let (.success(.confirmed(value)), .success(.ignored)):
-                matched = false
-                decision = value
-            default:
-                fatalError("unexpected decision claim outcome")
-            }
             let next = expectRealtimeIdentity(
                 await runtime.completeRealtimeResidentBrainInterruption(decision), "claim audit settles"
             )
             let cancels = await stack.provider.interruptCount()
             expect(cancels == 1 && decision.responseID == target.responseID && next == decision.nextIdentity,
                    "claim attempt cannot retarget the stored cancellation")
-            print("v3_internal_claim_response_binding=\(matched ? "PASS" : "FAIL") original_target_preserved=1")
-            if !matched { exit(1) }
+            print("v3_internal_claim_turn_response_binding=PASS original_target_preserved=1 repeat_ignored=1")
         }
 
         static func testV3ProposalSafety(fixture: Data) async throws {
@@ -209,12 +201,21 @@
                     identity: .init(session: playback.session, turnID: .init(), responseID: nil, contextRevision: current),
                     sequence: 5, kind: .userSpeechStarted, ingressTimestampNanoseconds: monotonicNow()
                 )
-                let result = try await receiveProposal(stack, event: onset)
-                expect(result.disposition == .accepted(onset), "new user activity is valid in either case")
+                await stack.provider.enqueue(onset)
+                let accepted = try await runtime.receiveRealtimeResidentBrainEvent(session: onset.identity.session)
+                expect(accepted == .accepted(onset), "new user activity is valid in either case")
+                let wrongTrigger = RealtimeResidentBrainEvent(
+                    identity: .init(session: playback.session, turnID: playback.turnID,
+                                    responseID: nil, contextRevision: current),
+                    sequence: onset.sequence, kind: onset.kind
+                )
+                expectDecision(await runtime.claimRealtimeResidentBrainInterruptionDecision(for: wrongTrigger),
+                               equals: .ignored(.staleEvidence), "playing turn is not the triggering user turn")
+                let result = await runtime.claimRealtimeResidentBrainInterruptionDecision(for: onset)
                 if settled {
-                    expectDecision(result.decision, equals: .ignored(.staleEvidence), "no target after playback")
+                    expectDecision(result, equals: .ignored(.staleEvidence), "no target after playback")
                 } else {
-                    let decision = confirmedDecision(result.decision, message: "terminal response still playing")
+                    let decision = confirmedDecision(result, message: "terminal response still playing")
                     expect(decision.responseID == playback.responseID && decision.turnID == playback.turnID,
                            "only the registered output is cleared")
                     _ = expectRealtimeIdentity(
@@ -225,6 +226,77 @@
                 expect(count == (settled ? 0 : 1), "one Runtime interruption only while playback remains")
             }
             print("v3_provider_terminal=playing_interrupt_once settled_no_interrupt=1")
+        }
+
+        static func testV3ClearTimingFailures() async throws {
+            for (mode, outcome) in [("missingR", "invalidTiming"), ("reversed", "invalidTiming"),
+                                    ("expiredR", "timedOut"), ("missingH", "timedOut")] {
+                let hardware = FakeVoiceHardware()
+                let adapter = MacSpeechNativeRealtimeSession(makeTransport: { hardware.makeTransport() })
+                let session = RealtimeBrainSessionIdentity(
+                    residentID: "fake", runtimeSessionID: mode, brainLeaseID: UUID(), routeEpoch: 1, generation: 1
+                )
+                let target = R81Target(session: session, turnID: .init(), responseID: .init(), contextRevision: 1)
+                let generation = await adapter.reserveCaptureGeneration()!
+                _ = try await adapter.startCapture(session: session, generation: generation) { _ in }
+                let engine = hardware.update { $0.graphs[0] }
+                let prepared = await adapter.preparePlayback(identity: eventIdentity(target))
+                let pcm = nativeResidentPCM().bytes
+                let queued = await adapter.enqueue(pcm16Bytes: pcm, sequence: 1, generation: prepared.generation)
+                expect(queued.enqueuedChunkCount == 1, "old token has PCM before clear")
+                let wrong = RealtimeConfirmedInterruption(
+                    decisionID: UUID(), interruptedIdentity: session, nextIdentity: session,
+                    turnID: target.turnID, responseID: .init(), hostCommand: .clearPlayback,
+                    confirmedAtNanoseconds: monotonicNow()
+                )
+                let rejected = await adapter.clearConfirmed(
+                    wrong, controllerReceivedAt: monotonicNow(), playbackToken: prepared.generation
+                )
+                expect(rejected.generation == prepared.generation
+                    && rejected.lastError == MacSpeechAudioOutputHostError.staleGeneration.rawValue,
+                       "wrong response cannot rotate the actual playback token")
+
+                let receivedAt = monotonicNow()
+                let confirmedAt: UInt64? = switch mode {
+                case "missingR": nil
+                case "reversed": receivedAt + 1
+                case "expiredR": receivedAt - 60_000_000
+                default: receivedAt
+                }
+                let decision = RealtimeConfirmedInterruption(
+                    decisionID: UUID(), interruptedIdentity: session, nextIdentity: session,
+                    turnID: target.turnID, responseID: target.responseID, hostCommand: .clearPlayback,
+                    confirmedAtNanoseconds: confirmedAt
+                )
+                let staleToken = prepared.generation - 1
+                let stale = await adapter.clearConfirmed(decision, controllerReceivedAt: receivedAt, playbackToken: staleToken)
+                expect(stale.generation == prepared.generation
+                    && stale.lastError == MacSpeechAudioOutputHostError.staleGeneration.rawValue,
+                       "stale token cannot clear the current playback")
+                let failed = await adapter.clearConfirmed(
+                    decision, controllerReceivedAt: receivedAt, playbackToken: prepared.generation
+                )
+                let evidence = await adapter.nativeVoiceDiagnosticReadback().interruptionClears
+                expect(evidence.count == 3 && evidence.prefix(2).allSatisfy {
+                    $0.outcome == "identityMismatch" && $0.clearToken == nil && $0.hostCompletedAtNanoseconds == nil
+                } && evidence[1].requestedPlaybackToken == staleToken,
+                       "wrong response and stale token have no attributed clear")
+                let record = evidence.last
+                expect(record?.decisionID == decision.decisionID && record?.outcome == outcome
+                    && record?.confirmedAtNanoseconds == confirmedAt
+                    && record?.controllerReceivedAtNanoseconds == receivedAt
+                    && record?.hostCompletedAtNanoseconds == nil, "no timestamp fabricated for \(mode)")
+                expect(failed.lastError == MacSpeechAudioOutputHostError.consumerTimedOut.rawValue
+                    && record?.playback?.token == prepared.generation && record?.clearToken == prepared.generation + 1,
+                       "failed evidence still invalidates old PCM for \(mode)")
+                let zeros = engine.render(113, sampleTime: 96_000, hostTime: mach_absolute_time(), flags: 3)
+                expect(zeros.allSatisfy { $0 == 0 }, "old PCM cannot play after \(mode)")
+                _ = await adapter.close()
+                let sealed = await adapter.nativeVoiceDiagnosticReadback()
+                expect(sealed.interruptionClears.last?.outcome == outcome && engine.read().stops == 1,
+                       "closing the route keeps the diagnostic and stops once")
+            }
+            print("v3_clear_timing_controls=PASS missing_R reversed_R_C expired_R missing_H wrong_response stale_token")
         }
 
         static func verifyV3Recovery(
