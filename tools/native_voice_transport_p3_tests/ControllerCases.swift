@@ -31,6 +31,14 @@
             try await testNativeVoicePlaybackAndClear()
             try await testNativeVoiceController(fixture: fixture, qwen38ModelVAD: true, omitListeningBoundary: true)
             try await testNativeVoiceController(fixture: fixture, qwen38ModelVAD: true)
+            #if NATIVE_VOICE_V3_AUDIT
+            testNativeVoiceCaptureQueue()
+            let data = try Data(contentsOf: fixture)
+            try await testV3ProposalSafety(fixture: data)
+            try await testV3PlaybackTail(fixture: data)
+            print("v3_controller_checks=\(checks) PASS")
+            try await auditDecisionClaim(fixture: data)
+            #endif
             print("apple_vp_qwen38_controller_checks=\(checks) PASS")
             print("apple_vp_qwen38_device_access=ZERO")
         }
@@ -126,6 +134,12 @@
             let completion = await adapter.lastClearCompletedAtNanoseconds
             expect(cleared.state == .prepared && completion.map { $0 - began <= 50_000_000 } == true,
                    "consumer-confirmed clear completes within the contract")
+            #if NATIVE_VOICE_V3_AUDIT
+            let earlierRuntimeConfirmation = began - 60_000_000
+            expect(completion.map { $0 - earlierRuntimeConfirmation > 50_000_000 } == true,
+                   "a synthetic pre-controller delay invalidates an otherwise timely local clear")
+            print("v3_timing_control=synthetic_60ms_before_controller host_only=PASS runtime_to_host=FAIL")
+            #endif
             _ = await backpressured.value
             let duplicate = await adapter.clearConfirmed(decision, confirmedAt: began)
             expect(duplicate.state == .failed && nvt_rt_stats(lease.context).active_token == cleared.generation,
@@ -366,7 +380,12 @@
             }
             let afterOldWire = await adapter.currentSnapshot()
             expect(afterOldWire.state == .prepared, "old Runtime PCM and EOS never arm native rendering")
-            if verifyCloseout {
+            #if NATIVE_VOICE_V3_AUDIT
+            let verifyFence = verifyCloseout || qwen38ModelVAD
+            #else
+            let verifyFence = verifyCloseout
+            #endif
+            if verifyFence {
                 try await verifyNativeVoiceContentFence(adapter, engine: engine, provider: provider)
             }
             let newStart = monotonicNow()
@@ -377,6 +396,17 @@
             let interrupts = await provider.interruptCount()
             expect(interrupts == 1 && engine.read().starts == 1 && engine.read().stops == 0,
                    "only Runtime confirmed once, reusing the session graph")
+            #if NATIVE_VOICE_V3_AUDIT
+            if qwen38ModelVAD {
+                guard let next = await provider.lastAudioFrame()?.identity else {
+                    fatalError("missing N+1 capture identity")
+                }
+                try await verifyV3Recovery(
+                    adapter, provider: provider, controller: controller, engine: engine,
+                    next: next, samplePosition: (initialPackets + 15) * 882
+                )
+            }
+            #endif
             if verifyCloseout {
                 let next = await provider.lastAudioFrame()!.identity
                 try await verifyNativeVoiceControllerEOS(adapter, provider: provider, controller: controller, next: next)

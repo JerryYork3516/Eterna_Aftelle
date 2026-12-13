@@ -15,7 +15,7 @@ tests=tools/native_voice_transport_p3_tests
 c=(-O0)
 swift=(-Onone)
 case "$mode" in
-  normal|evidence|qwen38) ;;
+  normal|evidence|qwen38|qwen38-v3) ;;
   release) c=(-O2); swift=(-O) ;;
   tsan) c=(-g -O1 -fsanitize=thread); swift=(-g -sanitize=thread) ;;
   asan) c=(-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all); swift=(-g -sanitize=address) ;;
@@ -45,9 +45,13 @@ for i in "${!hosts[@]}"; do hosts[i]="$app/${hosts[i]}"; done
 cat tools/realtime_interruption_evidence_tests/RealtimeInterruptionEvidenceTests.swift \
   "$tests/ControllerCases.swift" tools/native_voice_transport_p4_tests/CloseoutCases.swift >"$work/ControllerTests.swift"
 defs=(-D DEBUG -D NATIVE_VOICE_P3_OFFLINE_TEST)
-if [[ "$mode" == qwen38 ]]; then
+if [[ "$mode" == qwen38 || "$mode" == qwen38-v3 ]]; then
   [[ "$#" == 2 && -f "$2" ]] || exit 64
   defs+=(-D APPLE_VP_QWEN38_LAB)
+  if [[ "$mode" == qwen38-v3 ]]; then
+    cat "$tests/V3Cases.swift" >>"$work/ControllerTests.swift"
+    defs+=(-D NATIVE_VOICE_V3_AUDIT)
+  fi
 fi
 if [[ "$mode" == evidence ]]; then
   defs+=(-D NATIVE_VOICE_ACOUSTIC_EVIDENCE_OFFLINE_TEST)
@@ -60,7 +64,7 @@ swiftc "${defs[@]}" -parse-as-library -module-cache-path "$work/modules" \
   tools/speech_audio_output_tests/FakeMacSpeechAudioOutputPlayer.swift \
   tools/native_voice_transport_p2_tests/FakeVoiceEngine.swift "$work/ControllerTests.swift" "$work/"*.o -o "$work/controller"
 mkdir "$work/runtime-home"
-if [[ "$mode" == qwen38 ]]; then
+if [[ "$mode" == qwen38 || "$mode" == qwen38-v3 ]]; then
   CFFIXED_USER_HOME="$work/runtime-home" "$work/controller" --apple-vp-qwen38-lab "$2"
   exit 0
 fi

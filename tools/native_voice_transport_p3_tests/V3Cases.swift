@@ -1,0 +1,265 @@
+#if DEBUG && NATIVE_VOICE_P3_OFFLINE_TEST && APPLE_VP_QWEN38_LAB
+    private extension R81RealtimeProvider {
+        func latestV3Revision() -> UInt64? { contextUpdates.last?.contextRevision }
+    }
+
+    private extension RealtimeInterruptionEvidenceTests {
+        // Exercise the internal claim boundary separately from the accepted-event delivery path.
+        static func auditDecisionClaim(fixture: Data) async throws {
+            let stack = try await makeStack(fixture: fixture)
+            let runtime = stack.runtime
+            runtime.enableAppleVPQwen38LabModelVAD()
+            let target = stack.target
+            let valid = proposalEvent(target, sequence: 4)
+            await stack.provider.holdInterrupt()
+            await stack.provider.enqueue(valid)
+            let accepted = try await runtime.receiveRealtimeResidentBrainEvent(session: target.session)
+            expect(accepted == .accepted(valid), "control proposal reaches Runtime")
+            let wrong = R81Target(
+                session: target.session, turnID: target.turnID, responseID: .init(),
+                contextRevision: target.contextRevision
+            )
+            let mismatch = await runtime.claimRealtimeResidentBrainInterruptionDecision(
+                for: proposalEvent(wrong, sequence: valid.sequence)
+            )
+            let original = await runtime.claimRealtimeResidentBrainInterruptionDecision(for: valid)
+            await waitUntil("claim audit holds exactly one transition") { await stack.provider.isInterruptHeld() }
+            await stack.provider.releaseInterrupt()
+            let matched: Bool
+            let decision: RealtimeConfirmedInterruption
+            switch (mismatch, original) {
+            case let (.success(.ignored), .success(.confirmed(value))):
+                matched = true
+                decision = value
+            case let (.success(.confirmed(value)), .success(.ignored)):
+                matched = false
+                decision = value
+            default:
+                fatalError("unexpected decision claim outcome")
+            }
+            let next = expectRealtimeIdentity(
+                await runtime.completeRealtimeResidentBrainInterruption(decision), "claim audit settles"
+            )
+            let cancels = await stack.provider.interruptCount()
+            expect(cancels == 1 && decision.responseID == target.responseID && next == decision.nextIdentity,
+                   "claim attempt cannot retarget the stored cancellation")
+            print("v3_internal_claim_response_binding=\(matched ? "PASS" : "FAIL") original_target_preserved=1")
+            if !matched { exit(1) }
+        }
+
+        static func testV3ProposalSafety(fixture: Data) async throws {
+            let control = try await makeStack(fixture: fixture)
+            let ordinary = try await receiveProposal(control, event: proposalEvent(control.target, sequence: 4))
+            expectDecision(ordinary.decision, equals: .observed, "ordinary Runtime still requires acoustic evidence")
+            let ordinaryCancels = await control.provider.interruptCount()
+            expect(ordinaryCancels == 0, "the experiment policy is instance-local")
+
+            let stack = try await makeStack(fixture: fixture)
+            let runtime = stack.runtime
+            runtime.enableAppleVPQwen38LabModelVAD()
+            let target = stack.target
+            let session = target.session
+            let identity = eventIdentity(target)
+            let history = try stack.sessionStore.loadMostRecentDialogueEntries()
+            let memory = runtime.narrativeMemoryDebugSnapshot()
+            let relationship = runtime.currentRelationshipState
+
+            var sequence: UInt64 = 4
+            func reject(
+                _ label: String, _ envelope: RealtimeBrainEventIdentity,
+                nested: RealtimeBrainEventIdentity? = nil, reason: String = "speech",
+                timestamp: UInt64? = nil
+            ) async throws {
+                let event = RealtimeResidentBrainEvent(
+                    identity: envelope, sequence: sequence,
+                    kind: .interruptionProposed(.init(identity: nested ?? envelope, reason: reason)),
+                    ingressTimestampNanoseconds: timestamp ?? monotonicNow()
+                )
+                let result = try await receiveProposal(stack, event: event)
+                // Foreign sessions are rejected before consuming the active stream's sequence.
+                if envelope.session != session {
+                    expect(result.disposition == .rejectedStale, label)
+                } else {
+                    sequence += 1
+                    if timestamp != nil {
+                        expect(result.disposition == .accepted(event), "timestamp reaches the Runtime check")
+                        expectDecision(result.decision, equals: .ignored(.invalidEvidence), label)
+                    } else {
+                        expect(result.disposition == .rejectedInvalidIdentity
+                            || result.disposition == .rejectedInvalidEvent, label)
+                    }
+                }
+                guard case .success(.ignored) = result.decision else {
+                    fatalError("invalid proposal granted a decision: \(label)")
+                }
+                let cancels = await stack.provider.interruptCount()
+                expect(cancels == 0 && runtime.realtimeInterruptionTimingForTesting() == nil, label)
+            }
+
+            let wrongResident = RealtimeBrainSessionIdentity(
+                residentID: session.residentID + "-other", runtimeSessionID: session.runtimeSessionID,
+                brainLeaseID: session.brainLeaseID, routeEpoch: session.routeEpoch, generation: session.generation
+            )
+            for stale in wrongSessions(for: session) + [wrongResident] {
+                try await reject("wrong authority", .init(
+                    session: stale, turnID: target.turnID, responseID: target.responseID, contextRevision: 1
+                ))
+            }
+            let other = RealtimeBrainEventIdentity(
+                session: session, turnID: target.turnID, responseID: .init(), contextRevision: 1
+            )
+            try await reject("wrong response", other)
+            try await reject("payload identity mismatch", identity, nested: other)
+            try await reject("empty reason", identity, reason: " ")
+            try await reject("different turn", .init(
+                session: session, turnID: .init(), responseID: target.responseID, contextRevision: 1
+            ))
+            try await reject("wrong revision", .init(
+                session: session, turnID: target.turnID, responseID: target.responseID, contextRevision: 2
+            ))
+            try await reject("zero timestamp", identity, timestamp: 0)
+            try await reject("future timestamp", identity, timestamp: .max)
+            try await reject("expired proposal", identity, timestamp: monotonicNow() - 2_000_000_001)
+
+            let duplicate = try await receiveProposal(stack, event: proposalEvent(target, sequence: sequence - 1))
+            expect(duplicate.disposition == .rejectedDuplicate, "replayed sequence cannot become fresh")
+            let valid = RealtimeResidentBrainEvent(
+                identity: identity, sequence: sequence, kind: proposalEvent(target, sequence: sequence).kind,
+                ingressTimestampNanoseconds: monotonicNow()
+            )
+            await stack.provider.holdInterrupt()
+            let result = try await receiveProposal(stack, event: valid)
+            let decision = confirmedDecision(result.decision, message: "fresh targeted model evidence")
+            let timing = runtime.realtimeInterruptionTimingForTesting()
+            expect(timing?.decisionID == decision.decisionID && decision.interruptedIdentity == session
+                && decision.responseID == target.responseID && decision.turnID == target.turnID,
+                "Runtime timestamp binds the exact response and decision")
+            expectDecision(await runtime.claimRealtimeResidentBrainInterruptionDecision(for: valid),
+                           equals: .ignored(.staleEvidence), "the decision is consumed only once")
+            await waitUntil("one held interruption") { await stack.provider.isInterruptHeld() }
+            let kernel = OrchestrationKernel(runtimeCore: runtime)
+            let oldInput = await kernel.sendRealtimeResidentBrainAudio(inputFrame(session: session))
+            expectFailure(oldInput, equals: .invalidIdentity, "no stale input during transition")
+            await stack.provider.releaseInterrupt()
+            let next = expectRealtimeIdentity(
+                await runtime.completeRealtimeResidentBrainInterruption(decision), "one completion"
+            )
+            expect(next == decision.nextIdentity && next.generation == session.generation + 1
+                && next.brainLeaseID == session.brainLeaseID && next.routeEpoch == session.routeEpoch
+                && next.residentID == session.residentID && next.runtimeSessionID == session.runtimeSessionID,
+                "one generation advance preserves all other authority")
+
+            let staleOutput = RealtimeBrainSemanticOutput(
+                canonicalText: "discard this old turn",
+                narrativeMemoryCandidates: [.init(
+                    identity: identity, candidateID: "stale-v3", memoryType: "confirmed_plan",
+                    summary: "old turn", sourceTurnIDs: [target.turnID.rawValue.uuidString.lowercased()],
+                    consentSignal: "explicit_remember_request", sensitivityFlags: [],
+                    evidenceSource: "explicit_user_statement", inputClassification: "explicit_memory_worthy",
+                    confidence: 0.95
+                )],
+                relationshipEvidenceCandidates: [.init(
+                    identity: identity, evidenceType: "explicit_familiarity_or_trust", evidenceDetected: true,
+                    evidenceSource: "explicit_user_expression", requiresUserConfirmation: false, confidence: 0.95
+                )]
+            )
+            let staleTool = RealtimeBrainToolCallCandidate(
+                identity: identity, callID: .init(rawValue: "old-tool"), toolName: "permission_test_action",
+                arguments: Data("{}".utf8)
+            )
+            let staleEvents: [RealtimeResidentBrainEventKind] = [
+                valid.kind, .residentSemanticFinal(staleOutput), .toolCall(staleTool),
+                .residentAudioDelta(audioDelta(sequence: 2)), .residentSpeakingStopped
+            ]
+            for kind in staleEvents {
+                await stack.provider.enqueue(.init(identity: identity, sequence: sequence, kind: kind))
+                sequence += 1
+                let disposition = try await runtime.receiveRealtimeResidentBrainEvent(session: next)
+                expect(disposition == .rejectedStale, "old generation event cannot cross N+1")
+            }
+            let cancels = await stack.provider.interruptCount()
+            let count = await stack.provider.responseCreateCount()
+            let after = try stack.sessionStore.loadMostRecentDialogueEntries()
+            expect(cancels == 1 && count == 1, "no repeated cancellation or generation of replies")
+            expect(history == after && memory == runtime.narrativeMemoryDebugSnapshot()
+                && relationship == runtime.currentRelationshipState, "no persistence from rejected events")
+            print("v3_negative_proposals=13 replay_rejected=1 decision_claims=1 cancels=1 stale_rejected=5 persistence=unchanged")
+        }
+
+        static func testV3PlaybackTail(fixture: Data) async throws {
+            for settled in [true, false] {
+                let stack = try await makeStack(fixture: fixture)
+                let runtime = stack.runtime
+                runtime.enableAppleVPQwen38LabModelVAD()
+                let playback = eventIdentity(stack.target)
+                expectRealtimeSuccess(runtime.registerRealtimeResidentBrainPlaybackTarget(playback), "register target")
+                let final = RealtimeResidentBrainEvent(
+                    identity: playback, sequence: 4, kind: .residentSemanticFinal(.init(canonicalText: "completed"))
+                )
+                await stack.provider.enqueue(final)
+                let disposition = try await runtime.receiveRealtimeResidentBrainEvent(session: playback.session)
+                expect(disposition == .accepted(final), "model response reaches its terminal state")
+                if settled {
+                    expect(runtime.settleRealtimeResidentBrainPlaybackTarget(playback), "retire digital output")
+                }
+                guard let current = await stack.provider.latestV3Revision() else {
+                    fatalError("missing context readback after the completed turn")
+                }
+                let onset = RealtimeResidentBrainEvent(
+                    identity: .init(session: playback.session, turnID: .init(), responseID: nil, contextRevision: current),
+                    sequence: 5, kind: .userSpeechStarted, ingressTimestampNanoseconds: monotonicNow()
+                )
+                let result = try await receiveProposal(stack, event: onset)
+                expect(result.disposition == .accepted(onset), "new user activity is valid in either case")
+                if settled {
+                    expectDecision(result.decision, equals: .ignored(.staleEvidence), "no target after playback")
+                } else {
+                    let decision = confirmedDecision(result.decision, message: "terminal response still playing")
+                    expect(decision.responseID == playback.responseID && decision.turnID == playback.turnID,
+                           "only the registered output is cleared")
+                    _ = expectRealtimeIdentity(
+                        await runtime.completeRealtimeResidentBrainInterruption(decision), "finish tail interruption"
+                    )
+                }
+                let count = await stack.provider.interruptCount()
+                expect(count == (settled ? 0 : 1), "one Runtime interruption only while playback remains")
+            }
+            print("v3_provider_terminal=playing_interrupt_once settled_no_interrupt=1")
+        }
+
+        static func verifyV3Recovery(
+            _ adapter: MacSpeechNativeRealtimeSession, provider: R81RealtimeProvider, controller: AppController,
+            engine: FakeVoiceEngine, next: RealtimeBrainSessionIdentity, samplePosition: Int
+        ) async throws {
+            let target = R81Target(session: next, turnID: .init(), responseID: .init(), contextRevision: 1)
+            let user = RealtimeBrainEventIdentity(
+                session: next, turnID: target.turnID, responseID: nil, contextRevision: 1
+            )
+            await provider.enqueue(.init(identity: user, sequence: 1, kind: .userSpeechStarted))
+            try await feedNativeCapture(
+                engine, packets: 10, samplePosition: samplePosition, hostStart: monotonicNow(), includeNearEnd: true
+            )
+            await provider.enqueue(.init(identity: user, sequence: 2, kind: .userSpeechStopped))
+            await provider.enqueue(.init(identity: user, sequence: 3, kind: .userTranscriptFinal("next turn")))
+            await waitUntil("Runtime authorizes N+1 before receiving its audio") {
+                await provider.responseCreateCount() >= 2
+            }
+            let commands = await provider.recordedResponseCreateCommands()
+            expect(commands.count == 2 && commands.last?.identity == user, "exactly one new response")
+            await provider.enqueue(.init(
+                identity: eventIdentity(target), sequence: 4, kind: .residentAudioDelta(nativeResidentPCM())
+            ))
+            await waitUntil("new generation plays") { controller.realtimeFullDuplexSpeechStatus.phase == .speaking }
+            await provider.enqueue(.init(identity: eventIdentity(target), sequence: 5, kind: .residentSpeakingStopped))
+            await waitUntil("new generation finishes") { controller.realtimeFullDuplexSpeechStatus.phase == .listening }
+            let facts = try await nativeVoiceDiagnostic(adapter)
+            let handoff = facts["lastDigitalHandoff"] as? [String: Any]
+            let playback = handoff?["playback"] as? [String: Any]
+            let authority = playback?["authority"] as? [String: Any]
+            let cancels = await provider.interruptCount()
+            expect(authority?["runtimeGeneration"] as? UInt64 == next.generation && cancels == 1,
+                   "N+1 hands off on the same graph without a second cancellation")
+            print("v3_recovery=authorized_played_eos_listening")
+        }
+    }
+#endif
